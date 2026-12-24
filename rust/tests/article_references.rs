@@ -61,3 +61,22 @@ fn paper_title_does_not_disqualify_the_abstract() {
     let page = format!("<article><div><section class='item'><h3 class='page_title'>The city terminal</h3></section><section class='item abstract'><h2>Abstract</h2><p>{LEAD}</p></section><section class='item references'><h2>References</h2><div>{sources}</div></section></div></article>");
     assert_eq!(parse(&page, "en").text, format!("Abstract\n\n{LEAD}"));
 }
+
+#[test]
+fn separated_bibliography_must_not_displace_the_report() {
+    let prose="政府は今後十年間にわたってエネルギー政策を見直すと発表した。国内の企業にも新しい規制が適用される予定だ。";
+    let story = (1..=4)
+        .map(|i| format!("<p>{i}月に{prose}</p>"))
+        .collect::<String>();
+    let refs = (1..=12).map(|i|format!(r#"<li>Economic Research Institute, “Japan Proposes New Financing for Renewable Energy in Asia,” December {i}, 2025, <a href="https://example.org/reports/{i}">https://example.org/reports/{i}</a>.</li>"#)).collect::<String>();
+    let page = format!(
+        "<main><div><div>{story}</div></div><div><div><hr><ol>{refs}</ol></div></div></main>"
+    );
+    let text = parse(&page, "ja").text;
+    assert!(
+        text.contains("1月に") && text.contains("4月に") && !text.contains("Economic Research"),
+        "{text}"
+    );
+    let standalone = parse(&page.replace(&story, ""), "ja").text;
+    assert!(standalone.contains("Economic Research"));
+}

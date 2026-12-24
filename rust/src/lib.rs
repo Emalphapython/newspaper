@@ -1405,6 +1405,45 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             {
                 return false;
             }
+            // A menu state can be set on the page shell. Only ignore the
+            // modifier itself, leaving the navigation and other flags filtered.
+            if token
+                .strip_suffix("_menu_visible")
+                .or_else(|| token.strip_suffix("-menu-visible"))
+                .is_some_and(|prefix| !prefix.is_empty() && !NOISE.is_match(prefix))
+                && e.value().name() == "div"
+            {
+                let mut mains = e
+                    .child_elements()
+                    .filter(|child| child.value().name() == "main");
+                if mains.next().is_some_and(|main| {
+                    main.descendent_elements()
+                        .any(|node| node.value().name() == "h1")
+                }) && mains.next().is_none()
+                {
+                    return false;
+                }
+            }
+            // A sticky ad's end marker can name the entire grid row. Require
+            // a story column and a separate sibling column, never a lone slot.
+            if token.starts_with("stickyend-")
+                && token.contains("-ad-")
+                && e.value().name() == "div"
+                && named(e, "row")
+            {
+                let mut columns = e.child_elements().filter(|node| {
+                    node.attr("class")
+                        .is_some_and(|s| s.split_ascii_whitespace().any(|c| c.starts_with("col-")))
+                });
+                if columns.next().is_some_and(|first| {
+                    first
+                        .descendent_elements()
+                        .any(|node| node.value().name() == "article")
+                }) && columns.next().is_some()
+                {
+                    return false;
+                }
+            }
             if retry && (ad_layout(e, token) || site_setting(e, token)) {
                 return false;
             }
@@ -2436,6 +2475,53 @@ fn visibility_scan_matches_individual_attribute_lookups() {
     }
 }
 
+// A long bibliography can outscore the preceding report. Require a
+// separate block, repeated literal URL citations, and prose before it.
+fn trailing_bibliography(list: ElementRef) -> bool {
+    if !list
+        .prev_siblings()
+        .find_map(ElementRef::wrap)
+        .is_some_and(|e| e.value().name() == "hr")
+        || next_element(list).is_some()
+    {
+        return false;
+    }
+    let cited = list
+        .child_elements()
+        .filter(|li| {
+            li.value().name() == "li"
+                && li.child_elements().any(|a| {
+                    a.value().name() == "a"
+                        && a.attr("href").is_some_and(|href| {
+                            href.starts_with("https://")
+                                && a.text().next().is_some_and(|text| text.trim() == href)
+                        })
+                })
+        })
+        .nth(2)
+        .is_some();
+    cited
+        && list
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .take(2)
+            .any(|wrapper| {
+                wrapper
+                    .prev_siblings()
+                    .find_map(ElementRef::wrap)
+                    .is_some_and(|previous| {
+                        previous
+                            .descendent_elements()
+                            .filter(|node| {
+                                node.value().name() == "p"
+                                    && node.text().flat_map(str::chars).nth(39).is_some()
+                            })
+                            .nth(2)
+                            .is_some()
+                    })
+            })
+}
+
 // A free newsletter can reuse a publication's paid article template.
 // Only trust the owning article's explicit category on its direct body.
 // Leave all other visibility and access checks in force.
@@ -2689,6 +2775,7 @@ fn hidden_except_svg(
                                 .filter_map(ElementRef::wrap)
                                 .any(|a| a.value().name() == "a")
                     }))
+                    || (tag == "ol" && trailing_bibliography(e))
                     || (tag == "div"
                         && (named(e, "consentModule")
                             || named(e, "prompt-to-accept")
