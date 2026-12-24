@@ -1251,6 +1251,76 @@ fn editorial_columns(e: ElementRef, token: &str) -> bool {
     }
 }
 
+// Some off-canvas menus move the entire page next to a separate panel.
+// Exempt only the paired layout and page, never the panel or the menu.
+fn menu_story_layout(e: ElementRef, token: &str) -> bool {
+    let Some((prefix, kind)) = token.rsplit_once('-') else {
+        return false;
+    };
+    if !prefix.ends_with("-menu") || e.value().name() != "div" {
+        return false;
+    }
+    let (layout, page) = match kind {
+        "layout" => {
+            let Some(page) = e
+                .child_elements()
+                .find(|node| named(*node, &format!("{prefix}-page")))
+            else {
+                return false;
+            };
+            (e, page)
+        }
+        "page" => {
+            let Some(layout) = e.parent().and_then(ElementRef::wrap) else {
+                return false;
+            };
+            if !named(layout, &format!("{prefix}-layout")) {
+                return false;
+            }
+            (layout, e)
+        }
+        _ => return false,
+    };
+    let panel = format!("{prefix}-panel");
+    layout
+        .child_elements()
+        .any(|node| node.value().name() == "aside" && named(node, &panel))
+        && page.child_elements().any(|node| {
+            node.value().name() == "main"
+                && node
+                    .descendent_elements()
+                    .any(|n| n.value().name() == "article")
+        })
+}
+
+// A feature template can mark every column as shareable. Require the
+// headline in a sibling column and sustained unlinked prose in this one.
+fn shared_story_column(e: ElementRef) -> bool {
+    let Some(parent) = e.parent().and_then(ElementRef::wrap) else {
+        return false;
+    };
+    parent
+        .value()
+        .classes()
+        .any(|v| v.ends_with("-FeatureArticle"))
+        && e.descendent_elements()
+            .take(512)
+            .filter(|node| {
+                node.value().name() == "p"
+                    && node
+                        .children()
+                        .filter_map(|child| child.value().as_text())
+                        .any(|text| text.trim().chars().nth(49).is_some())
+            })
+            .nth(2)
+            .is_some()
+        && parent.child_elements().any(|node| {
+            node != e
+                && named(node, "share")
+                && node.child_elements().any(|h| h.value().name() == "h1")
+        })
+}
+
 fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
     if value.contains("author__bio-wrapper")
         && named(e, "author__bio-wrapper")
@@ -1402,6 +1472,15 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                 && e.value().name() == "div"
                 && e.child_elements()
                     .any(|child| child.value().name() == "main")
+            {
+                return false;
+            }
+            if (token == "share" && shared_story_column(e))
+                || ((token.ends_with("-menu-page") || token.ends_with("-menu-layout"))
+                    && token
+                        .split_once("-menu-")
+                        .is_some_and(|(prefix, _)| !NOISE.is_match(prefix))
+                    && menu_story_layout(e, token))
             {
                 return false;
             }
@@ -8749,7 +8828,16 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
                 let offer = normalize(&e.text().collect::<String>());
                 first == offer
             });
-    if offer_only
+    // A download wrapper may expose a PDF as one long base64 token.
+    // Keep prose that quotes a header, and leave real article links usable.
+    let encoded_pdf = article.text.len() >= 512
+        && (article.text.starts_with("JVBERi0x") || article.text.starts_with("JVBERi0y"))
+        && article
+            .text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    if encoded_pdf
+        || offer_only
         || challenge
         || interstitial(&article.text)
         || breadcrumb_only(&doc, &article.text)

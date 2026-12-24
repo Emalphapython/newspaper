@@ -50,3 +50,15 @@ fn raw_pdf_is_not_html() {
     let h = format!("%PDF-1.7\n1 0 obj\n<p>{LEAD}</p><p>{END}</p>");
     assert!(parse(&h, "en").text.is_empty());
 }
+
+#[test]
+fn encoded_pdf_payload_is_not_a_story() {
+    let encoded = format!("JVBERi0xLjcK{}", "QUFB".repeat(256));
+    let page = format!("<article><p>{encoded}</p></article>");
+    assert!(parse(&page, "en").text.is_empty());
+    let story=format!("<article><p>JVBERi0xLjcK is an example of an encoded file header. {LEAD}</p><p>{END}</p></article>");
+    assert!(parse(&story, "en").text.contains(END));
+    assert!(parse(&page.replace("JVBERi0x", "MONEYnow"), "en")
+        .text
+        .contains("MONEYnow"));
+}
