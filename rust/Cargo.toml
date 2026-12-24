@@ -1,0 +1,29 @@
+[package]
+name = "emalpha-newspaper"
+version = "0.1.0"
+edition = "2021"
+description = "EM Alpha Newspaper article extraction for offline HTML"
+rust-version = "1.86"
+license = "MIT"
+exclude = ["**/__pycache__/", "**/*.pyc"]
+
+[lib]
+name = "emalpha_newspaper"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3"]
+
+[dependencies]
+aho-corasick = "1"
+scraper = "0.24"
+ego-tree = "0.10"
+cssparser = "0.35"
+regex = "1"
+memchr = "2"
+pyo3 = { version = "0.25", optional = true, features = ["extension-module", "abi3-py311"] }
+serde_json = "1"
+url = "2.5"
+
+[dev-dependencies]
+flate2 = "1"

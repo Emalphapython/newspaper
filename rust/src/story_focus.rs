@@ -1,0 +1,1190 @@
+// A feed of unrelated cards can outweigh a short report. Require publisher
+// corroboration of the headline and the opening before changing the winner.
+use super::*;
+
+pub(super) fn recover(doc: &Html, html: &str, article: &Article) -> Option<String> {
+    let root = doc.root_element();
+    let elements = || root.descendants().filter_map(ElementRef::wrap);
+    if !article.text.is_empty()
+        && (html.contains("ticker__list") && html.contains("post-content")
+            || html.contains("visitor__txt") && html.contains("article-body__text")
+            || html.contains("Article-chapo") && html.contains("Card-body")
+            || html.contains("data-pasar__table") && html.contains("paywall"))
+    {
+        if let Some(replacement) = widget_replacement(doc, html, article) {
+            return Some(replacement);
+        }
+    }
+    if html.contains("BreachWallWrapper") && access_denied(html) {
+        let selected = normalize(&article.text);
+        if elements()
+            .filter(|e| {
+                e.value()
+                    .classes()
+                    .any(|s| s.ends_with("BreachWallWrapper"))
+            })
+            .any(|e| {
+                let menu = normalize(&e.text().collect::<Vec<_>>().join(" "));
+                menu.contains(&selected) || article.text.lines().all(|line| menu.contains(line))
+            })
+        {
+            return Some(String::new());
+        }
+    }
+    let title = open_graph(root, "og:title")?.trim();
+    let description = open_graph(root, "og:description")?.trim();
+    if html.contains("article-data-table") && html.contains("custom-excerpt")
+        || html.contains("o-lt-show__main") && html.contains("c-collapse__content")
+        || html.contains("photostory-view")
+        || html.contains("register-login") && html.contains("post-excerpt")
+        || html.contains(r#"<header style="display:contents">"#)
+            && html.contains("</p></div></div><div class=")
+        || html.contains("login-signage") && html.contains("article-summary")
+        || article.text.contains('℃') && html.contains("weather-widget")
+    {
+        if let Some(body) = panel_report(doc, html, article, title, description) {
+            return Some(body);
+        }
+    }
+    if !article.title.is_empty()
+        && title.starts_with(&article.title)
+        && description.chars().nth(59).is_some()
+        && !article.text.contains(description)
+    {
+        if let Some(text) = confirmed_report(root, article, description) {
+            // A public header excerpt must match the published summary in full.
+            // Unrelated premium navigation does not restrict visible chart prose.
+            if !recovery_locked(doc, html)
+                && (!access_denied(html)
+                    || (text == description && html.contains("article-header__excerpt")))
+            {
+                return Some(text);
+            }
+        }
+    }
+    if !description.is_empty() {
+        if let Some(body) = displaced(root, article, title, description) {
+            if !recovery_locked(doc, html) && !embedded_restricted(doc, html) {
+                return Some(body);
+            }
+        }
+    }
+    if title.is_empty()
+        || title != article.title
+        || description.chars().nth(39).is_none()
+        || article.text.contains(description)
+    {
+        return None;
+    }
+    if html.contains("n_details")
+        && html.contains("n_head")
+        && !recovery_locked(doc, html)
+        && !embedded_restricted(doc, html)
+    {
+        return streamed(root, title, description);
+    }
+    let empty = HashSet::new();
+    let public = |e: ElementRef| {
+        !hidden(e, true, &empty, false, false) && !access_marker(e) && !hidden_control(e)
+    };
+    let visible = |e: ElementRef| {
+        std::iter::once(e)
+            .chain(e.ancestors().filter_map(ElementRef::wrap))
+            .all(public)
+    };
+    let mut headings = elements().filter(|e| e.value().name() == "h1" && visible(*e));
+    let heading = headings.next()?;
+    if headings.next().is_some() || visible_heading(heading, &empty) != title {
+        return None;
+    }
+    // Separate paragraph wrappers can leave a single section as the winner.
+    if html.contains("text-paragraph") {
+        if let Some(body) = anchored_sections(heading, article, &empty) {
+            if !recovery_locked(doc, html) && !embedded_restricted(doc, html) {
+                return Some(body);
+            }
+        }
+    }
+    if heading.attr("data-testid") == Some("video-title") {
+        let panel = heading.ancestors().nth(1).and_then(ElementRef::wrap)?;
+        let p = panel
+            .child_elements()
+            .find(|p| p.attr("data-testid") == Some("video-abstract") && visible(*p))?;
+        let text = visible_heading(p, &empty);
+        return (text == description).then_some(text);
+    }
+    let mut bodies = elements().filter(|e| named(*e, "articleView") && visible(*e));
+    let body = bodies.next()?;
+    if bodies.next().is_some() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut before_prose = true;
+    for child in body.child_elements().filter(|e| public(*e)) {
+        // HTML5 closes a paragraph when it encounters a section. Preserve
+        // the deck and its line breaks when the publisher confirms it below.
+        if lines.is_empty()
+            && child.value().name() == "section"
+            && article_body(body)
+            && child.child_elements().all(|c| c.value().name() == "br")
+        {
+            lines.extend(child.text().map(normalize).filter(|s| !s.is_empty()));
+        } else if child.value().name() == "p" {
+            let line = visible_heading(child, &empty);
+            if !line.is_empty() {
+                before_prose = false;
+                lines.push(line);
+            }
+        } else if before_prose {
+            if let Some(caption) = child
+                .child_elements()
+                .find(|e| named(*e, "img_box_desc") && public(*e))
+            {
+                lines.push(visible_heading(caption, &empty));
+            }
+        }
+    }
+    let text = lines.join("\n\n");
+    (!before_prose
+        && lines.len() >= 3
+        && lines.concat().starts_with(description)
+        && !article.text.contains(&lines[1]))
+    .then_some(text)
+}
+
+// A widget can win even with a clearly marked story. Require every selected
+// line to come from that widget and corroborate visible prose independently.
+fn widget_replacement(doc: &Html, html: &str, article: &Article) -> Option<String> {
+    let root = doc.root_element();
+    let elements = || root.descendants().filter_map(ElementRef::wrap);
+    let compact = |s: &str| s.split_whitespace().collect::<String>();
+    let lines: Vec<_> = article
+        .text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(compact)
+        .collect();
+    let owns = |e: ElementRef| {
+        let content = compact(&e.text().collect::<String>());
+        !lines.is_empty() && lines.iter().all(|l| content.contains(l))
+    };
+    if html.contains("data-pasar__table") && html.contains("paywall") && access_denied(html) {
+        let panels: Vec<_> = elements()
+            .filter(|e| {
+                named(*e, "paywall")
+                    || (e.value().name() == "table" && named(*e, "data-pasar__table"))
+            })
+            .map(|e| compact(&e.text().collect::<String>()))
+            .collect();
+        if lines
+            .iter()
+            .all(|line| panels.iter().any(|panel| panel.contains(line)))
+        {
+            return Some(String::new());
+        }
+    }
+    let desc = normalize(open_graph(root, "og:description")?);
+    if desc.chars().nth(24).is_none() || article.title.is_empty() {
+        return None;
+    }
+    let empty = HashSet::new();
+    let clean = |n: ElementRef| {
+        !hidden(n, true, &empty, false, false)
+            && !unrelated_detail(n)
+            && !access_marker(n)
+            && !sponsored_element(n)
+            && !named(n, "paywall")
+    };
+    let visible = |e: ElementRef| {
+        clean(e)
+            && e.ancestors().filter_map(ElementRef::wrap).all(clean)
+            && e.descendants().filter_map(ElementRef::wrap).all(clean)
+    };
+    if html.contains("Article-chapo") && elements().any(|e| named(e, "Card-body") && owns(e)) {
+        // A separate public standfirst may precede a locked story.
+        // Mobile and desktop copies may coexist. Try every matching
+        // opening before returning an empty body for the caller to retry.
+        let mut hidden_copy = false;
+        let description = desc.replace('’', "'");
+        for lead in elements().filter(|e| named(*e, "Article-chapo")) {
+            let Some(header) = lead.prev_siblings().find_map(ElementRef::wrap) else {
+                continue;
+            };
+            if !named(header, "Article-header")
+                || !header.descendent_elements().any(|e| {
+                    e.value().name() == "h1" && visible_heading(e, &empty) == article.title
+                })
+            {
+                continue;
+            }
+            if !visible(lead) {
+                hidden_copy = true;
+                continue;
+            }
+            let text = visible_heading(lead, &empty);
+            if text.replace('’', "'") == description {
+                return Some(text);
+            }
+        }
+        return hidden_copy.then(String::new);
+    }
+    if normalize(open_graph(root, "og:title")?) != article.title {
+        return None;
+    }
+    let mut stories = elements().filter(|e| {
+        e.value().name() == "article"
+            && !e
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|n| n.value().name() == "article")
+    });
+    let story = stories.next()?;
+    if stories.next().is_some() {
+        return None;
+    }
+    if html.contains("visitor__txt") {
+        let visitor = story
+            .child_elements()
+            .find(|e| named(*e, "visitor") && owns(*e))?;
+        let body = visitor.prev_siblings().find_map(ElementRef::wrap)?;
+        let wrapper = body
+            .child_elements()
+            .find(|e| named(*e, "article-body__text"))?;
+        let p = wrapper.child_elements().next()?;
+        if named(body, "article-body") && (recovery_locked(doc, html) || !visible(p)) {
+            return Some(String::new());
+        }
+        let lead = visible_heading(p, &empty);
+        // Some publishers advertise a paywalled continuation. Accept only
+        // the single summary paragraph preceding the registration panel.
+        let scoped = || {
+            elements()
+                .filter(|e| {
+                    e.value().name() == "script" && e.attr("type") == Some("application/ld+json")
+                })
+                .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.inner_html()).ok())
+                .any(|v| {
+                    v.pointer("/hasPart/cssSelector").and_then(|v| v.as_str()) == Some(".paywall")
+                })
+        };
+        return (named(body, "article-body")
+            && wrapper.child_elements().nth(1).is_none()
+            && (!access_denied(html)
+                || (desc.ends_with('…') && scoped() && lead.chars().count() <= 220))
+            && p.value().name() == "p"
+            && visible(p)
+            && lead.starts_with(desc.trim_end_matches('…')))
+        .then_some(lead);
+    }
+    if recovery_locked(doc, html)
+        || access_denied(html)
+        || !elements().any(|e| {
+            named(e, "ticker__list") && owns(e) && !e.ancestors().any(|n| n.id() == story.id())
+        })
+    {
+        return None;
+    }
+    let mut bodies = story
+        .descendent_elements()
+        .filter(|e| named(*e, "post-content"));
+    let body = bodies.next()?;
+    if bodies.next().is_some() {
+        return None;
+    }
+    let paragraphs: Vec<_> = body
+        .child_elements()
+        .filter(|e| e.value().name() == "p" && visible(*e))
+        .map(|p| visible_heading(p, &empty))
+        .filter(|s| !s.is_empty())
+        .collect();
+    (paragraphs.len() >= 2 && paragraphs[0] == desc).then(|| paragraphs.join("\n\n"))
+}
+
+// Only displace prose when the selection belongs to a widget, or a
+// publisher explicitly presents a sequence of photos as the report.
+fn panel_report(
+    doc: &Html,
+    html: &str,
+    article: &Article,
+    title: &str,
+    description: &str,
+) -> Option<String> {
+    let empty = HashSet::new();
+    let elements = || {
+        doc.root_element()
+            .descendants()
+            .filter_map(ElementRef::wrap)
+    };
+    let public = |e: ElementRef| {
+        std::iter::once(e)
+            .chain(e.ancestors().filter_map(ElementRef::wrap))
+            .all(|a| {
+                !hidden(a, true, &empty, false, false)
+                    && !unrelated_detail(a)
+                    && !id_or_class(a).any(|v| RESTRICTED.is_match(v))
+                    && a.value().name() != "dialog"
+                    && !named(a, "teaser")
+            })
+    };
+    if article.title.is_empty()
+        || normalize(title) != article.title
+        || description.chars().nth(39).is_none()
+        || article.text.is_empty()
+        || recovery_locked(doc, html)
+    {
+        return None;
+    }
+    if html.contains("article-data-table") && html.contains("custom-excerpt") {
+        let mut tables =
+            elements().filter(|e| e.value().name() == "table" && named(*e, "article-data-table"));
+        let table = tables.next()?;
+        let ancestors = || table.ancestors().filter_map(ElementRef::wrap);
+        let story = ancestors().find(|e| e.value().name() == "article")?;
+        let content = ancestors().find(|e| named(*e, "article-rich-content"))?;
+        let header = story
+            .child_elements()
+            .find(|e| e.value().name() == "header")?;
+        let excerpt = header
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .find(|e| named(*e, "custom-excerpt"))?;
+        if tables.next().is_some()
+            || !public(excerpt)
+            || excerpt.child_elements().next().is_some()
+            || visible_heading(excerpt, &empty) != description
+            || embedded_restricted(doc, html)
+            || !public(table)
+            || article.text.contains(description)
+        {
+            return None;
+        }
+        let mut lines = vec![description.to_owned()];
+        let section = content
+            .child_elements()
+            .find(|e| e.value().name() == "section")?;
+        let mut ranked = false;
+        let mut anchored = false;
+        for block in section
+            .child_elements()
+            .filter(|e| e.value().name() == "div" && public(*e))
+        {
+            for item in block.child_elements().filter(|e| public(*e)) {
+                if item.child_elements().any(|e| e == table) {
+                    for row in table
+                        .child_elements()
+                        .flat_map(|e| e.child_elements())
+                        .filter(|e| e.value().name() == "tr")
+                    {
+                        let cells = row.child_elements().collect::<Vec<_>>();
+                        if cells.len() != 2
+                            || row.descendants().filter_map(ElementRef::wrap).any(|e| {
+                                !matches!(e.value().name(), "tr" | "td" | "th" | "p") || !public(e)
+                            })
+                        {
+                            return None;
+                        }
+                        ranked = true;
+                        lines.push(format!(
+                            "{}: {}",
+                            visible_heading(cells[0], &empty),
+                            visible_heading(cells[1], &empty)
+                        ));
+                    }
+                } else if matches!(item.value().name(), "p" | "h3")
+                    && item.child_elements().all(|e| {
+                        e.value().name() == "strong"
+                            && public(e)
+                            && e.child_elements().next().is_none()
+                    })
+                {
+                    let line = visible_heading(item, &empty);
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if !anchored && item.value().name() == "h3" && article.text.contains(&line) {
+                        lines.push(article.text.clone());
+                        anchored = true;
+                    } else if !article.text.contains(&line) {
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        return (ranked && anchored).then(|| lines.join("\n\n"));
+    }
+    if html.contains("o-lt-show__main")
+        && html.contains("c-collapse__content")
+        && !embedded_restricted(doc, html)
+    {
+        let mut mains = elements().filter(|e| named(*e, "o-lt-show__main"));
+        let main = mains.next()?;
+        let story = main
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .find(|e| e.value().name() == "article")?;
+        let menu = story
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .filter(|e| {
+                e.value().name() == "h3"
+                    && e.parent()
+                        .and_then(ElementRef::wrap)
+                        .is_some_and(|p| named(p, "c-expandable"))
+            })
+            .map(|e| visible_heading(e, &empty))
+            .collect::<Vec<_>>();
+        if mains.next().is_some() || menu.len() < 3 || menu.join("\n\n") != article.text {
+            return None;
+        }
+        // Like a transcript, a collapsed FAQ is public only via an enabled
+        // control bound in both directions to the adjacent answer.
+        let mut lines = Vec::new();
+        let mut ids = HashSet::new();
+        for group in main
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .filter(|e| named(*e, "c-collapse"))
+        {
+            let mut children = group.child_elements();
+            let button = children.next()?;
+            let answer = children.next()?;
+            let content = answer.child_elements().next()?;
+            let p = content.child_elements().next()?;
+            if !public(group)
+                || button.value().name() != "button"
+                || hidden_control(button)
+                || [button, answer].into_iter().any(blocked_panel)
+                || !ids.insert(button.attr("id")?.trim())
+                || !ids.insert(answer.attr("id")?.trim())
+                || ids.contains("")
+                || button.attr("disabled").is_some()
+                || button
+                    .attr("aria-disabled")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                || button.attr("aria-expanded") != Some("false")
+                || button.attr("aria-controls") != Some(answer.attr("id")?)
+                || answer.attr("aria-labelledby") != Some(button.attr("id")?)
+                || !named(answer, "c-collapse__content")
+                || hidden_layout(answer)
+                || noneditorial_detail(answer)
+                || answer.attr("aria-hidden") != Some("true")
+                || !named(content, "c-content")
+                || p.value().name() != "p"
+                || content.child_elements().nth(1).is_some()
+                || std::iter::once(content)
+                    .chain(content.descendants().filter_map(ElementRef::wrap))
+                    .any(|e| {
+                        !matches!(e.value().name(), "div" | "p" | "span" | "a")
+                            || hidden(e, true, &empty, false, false)
+                            || unrelated_detail(e)
+                    })
+            {
+                return None;
+            }
+            let question = visible_heading(button, &empty);
+            if !question.ends_with('?') {
+                return None;
+            }
+            lines.push(question);
+            lines.push(visible_heading(p, &empty));
+        }
+        return (lines.len() >= 6).then(|| lines.join("\n\n"));
+    }
+    // The registration modal can contain several headings of its own.
+    // Replace it only when every selected line belongs to the same modal.
+    if html.contains("register-login") && html.contains("post-excerpt") {
+        let mut excerpts = elements().filter(|e| named(*e, "post-excerpt"));
+        let excerpt = excerpts.next()?;
+        let story = excerpt.parent().and_then(ElementRef::wrap)?;
+        let heading = excerpt.prev_siblings().find_map(ElementRef::wrap)?;
+        let headline = heading.child_elements().next()?;
+        if excerpts.next().is_some()
+            || story.value().name() != "article"
+            || !named(heading, "post-headline")
+            || !heading_tag(headline.value().name())
+            || !public(headline)
+            || visible_heading(headline, &empty) != article.title
+            || !public(excerpt)
+            || excerpt.child_elements().next().is_some()
+            || visible_heading(excerpt, &empty) != description
+            || embedded_restricted(doc, html)
+        {
+            return None;
+        }
+        return elements()
+            .filter(|e| named(*e, "register-login"))
+            .any(|dialog| {
+                let copy = normalize(&dialog.text().collect::<Vec<_>>().join(" "));
+                article.text.lines().all(|line| copy.contains(line))
+            })
+            .then(|| visible_heading(excerpt, &empty));
+    }
+    let mut headings = elements().filter(|e| e.value().name() == "h1");
+    let head = headings.next()?;
+    let headline = visible_heading(head, &empty);
+    if headings.next().is_some()
+        || !public(head)
+        || headline.is_empty()
+        || !article.title.starts_with(&headline)
+    {
+        return None;
+    }
+    let selected = normalize(&article.text);
+    let contains_selection =
+        |e: ElementRef| normalize(&e.text().collect::<Vec<_>>().join(" ")).contains(&selected);
+    let ancestors = || head.ancestors().filter_map(ElementRef::wrap);
+    if html.contains("login-signage") {
+        // A paid continuation may follow the public summary. Read only
+        // plain text and breaks matching the entire published description.
+        let story = ancestors().find(|e| e.value().name() == "article")?;
+        let mut summaries = story
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .filter(|e| e.value().name() == "p" && named(*e, "article-summary"));
+        let summary = summaries.next()?;
+        let body = summary.parent().and_then(ElementRef::wrap)?;
+        if summaries.next().is_some()
+            || !named(body, "article-body")
+            || !public(summary)
+            || !summary
+                .next_siblings()
+                .filter_map(ElementRef::wrap)
+                .any(|a| named(a, "login-signage") && contains_selection(a))
+            || summary
+                .child_elements()
+                .any(|e| e.value().name() != "br" || e.value().attrs().next().is_some())
+            || normalize(&summary.text().collect::<String>()) != normalize(description)
+        {
+            return None;
+        }
+        return Some(
+            summary
+                .text()
+                .map(normalize)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
+    }
+    if embedded_restricted(doc, html) {
+        return None;
+    }
+    let paragraph = |e: ElementRef| {
+        e.value().name() == "p"
+            && public(e)
+            && e.descendants()
+                .skip(1)
+                .filter_map(ElementRef::wrap)
+                .all(|span| {
+                    matches!(
+                        span.value().name(),
+                        "strong" | "em" | "b" | "i" | "a" | "span"
+                    ) && public(span)
+                })
+    };
+    if let Some(story) = ancestors().find(|e| named(*e, "photostory-view")) {
+        let mut bodies = story
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .filter(|e| named(*e, "entry-body") && e.attr("data-role") == Some("content"));
+        let body = bodies.next()?;
+        let lead = body
+            .prev_siblings()
+            .filter_map(ElementRef::wrap)
+            .find(|e| e.attr("data-role") == Some("sapo"))?;
+        if bodies.next().is_some()
+            || !public(lead)
+            || lead.child_elements().next().is_some()
+            || visible_heading(lead, &empty) != description
+        {
+            return None;
+        }
+        let mut lines = vec![description.to_owned()];
+        for panel in body
+            .child_elements()
+            .take_while(|e| e.attr("data-type") == Some("simpleimage"))
+        {
+            let figure = panel
+                .child_elements()
+                .find(|e| e.value().name() == "figure")?;
+            let caption = figure
+                .child_elements()
+                .find(|e| e.value().name() == "figcaption")?;
+            let p = caption.child_elements().next()?;
+            if !paragraph(p) || caption.child_elements().nth(1).is_some() {
+                return None;
+            }
+            let line = visible_heading(p, &empty);
+            line.chars().nth(59)?;
+            lines.push(line);
+        }
+        // A gallery can introduce a longer article. Keep the existing
+        // selection when it includes sustained prose outside the photos.
+        // Boxed embeds (e.g. a conference promotion) are separate panels.
+        let continuation = body
+            .child_elements()
+            .skip(lines.len() - 1)
+            .flat_map(|panel| panel.descendants().filter_map(ElementRef::wrap))
+            .filter(|p| {
+                paragraph(*p)
+                    && !p
+                        .ancestors()
+                        .filter_map(ElementRef::wrap)
+                        .take_while(|a| *a != body)
+                        .any(|a| a.attr("data-type") == Some("boxcontent"))
+            })
+            .map(|p| visible_heading(p, &empty))
+            .filter(|line| line.chars().nth(39).is_some() && article.text.contains(line))
+            .nth(1);
+        return (lines.len() >= 4 && continuation.is_none()).then(|| lines.join("\n\n"));
+    }
+    // A lead in a separate wrapper can lose to the adjacent, longer
+    // block. Both must use the same paragraph and container classes.
+    if html.contains(r#"<header style="display:contents">"#)
+        && !article.text.contains(description)
+        && headline == article.title
+    {
+        let story = ancestors().find(|e| e.value().name() == "article")?;
+        for body in story
+            .child_elements()
+            .filter(|e| e.value().name() == "div" && e.attr("class").is_some())
+        {
+            let Some(wrapper) = body.prev_siblings().find_map(ElementRef::wrap) else {
+                continue;
+            };
+            let Some(block) = wrapper.child_elements().next() else {
+                continue;
+            };
+            if wrapper.value().name() != "div"
+                || wrapper.child_elements().nth(1).is_some()
+                || block.value().name() != "div"
+                || block.attr("class") != body.attr("class")
+                || block.child_elements().nth(1).is_some()
+            {
+                continue;
+            }
+            let lead = block.child_elements().next()?;
+            if lead.attr("class").is_none()
+                || lead.child_elements().next().is_some()
+                || !paragraph(lead)
+                || visible_heading(lead, &empty) != description
+            {
+                continue;
+            }
+            let mut prose = body.child_elements().filter(|e| e.value().name() == "p");
+            let first = prose.next()?;
+            if prose.next().is_some()
+                && first.attr("class") == lead.attr("class")
+                && paragraph(first)
+                && article.text.lines().next() == Some(visible_heading(first, &empty).as_str())
+            {
+                return Some(format!("{description}\n\n{}", article.text));
+            }
+        }
+    }
+    if article.text.matches('℃').nth(2).is_none()
+        || !elements().any(|e| named(e, "weather-widget") && contains_selection(e))
+    {
+        return None;
+    }
+    let mut bodies = elements().filter(|e| e.value().name() == "article" && article_body(*e));
+    let body = bodies.next()?;
+    if bodies.next().is_some() {
+        return None;
+    }
+    let lines = body
+        .child_elements()
+        .filter(|e| paragraph(*e))
+        .map(|p| visible_heading(p, &empty))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>();
+    let prefix = description.chars().take(16).collect::<String>();
+    (lines.len() >= 3 && lines[0].starts_with(&prefix)).then(|| lines.join("\n\n"))
+}
+
+// These short reports compete with longer feeds and account dialogs.
+// Require both a visible headline and a complete matching opening. Only
+// the chart report continues inside the same paragraph after line breaks.
+fn confirmed_report(root: ElementRef, article: &Article, description: &str) -> Option<String> {
+    let title = article.title.as_str();
+    let empty = HashSet::new();
+    let visible = |e: ElementRef| {
+        std::iter::once(e)
+            .chain(e.ancestors().filter_map(ElementRef::wrap))
+            .all(|a| {
+                !hidden(a, true, &empty, false, false)
+                    && !access_marker(a)
+                    && !hidden_control(a)
+                    && !matches!(
+                        a.value().name(),
+                        "aside" | "nav" | "footer" | "form" | "dialog"
+                    )
+                    && !a
+                        .attr("role")
+                        .is_some_and(|role| role.eq_ignore_ascii_case("complementary"))
+                    && !sponsored_element(a)
+                    && !named(a, "body-article-full-content")
+                    && !id_or_class(a).any(|v| {
+                        RESTRICTED.is_match(v)
+                            && !(named(a, "article-header__excerpt") && named(a, "__with-paywall"))
+                    })
+            })
+    };
+    let elements = || root.descendants().filter_map(ElementRef::wrap);
+    let mut matches = elements()
+        .filter(|e| e.value().name() == "p")
+        .filter_map(|p| {
+            let parent = p.parent().and_then(ElementRef::wrap)?;
+            let card = named(p, "lead") && named(parent, "kotegTitle");
+            let chart = named(p, "chartanalyse");
+            if !(card
+                || chart
+                || parent.attr("data-ga-body").is_some()
+                || (named(parent, "introduction")
+                    && parent
+                        .parent()
+                        .and_then(ElementRef::wrap)
+                        .is_some_and(|a| named(a, "article-header__excerpt"))))
+                || !visible(p)
+            {
+                return None;
+            }
+            let mut raw = String::new();
+            for child in p.children() {
+                if let Some(t) = child.value().as_text() {
+                    raw.push_str(t);
+                } else if let Some(e) = ElementRef::wrap(child) {
+                    match e.value().name() {
+                        "br" if chart => raw.push('\n'),
+                        "a" if chart && e.child_elements().next().is_none() && visible(e) => {
+                            raw.extend(e.text())
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            let lines = raw
+                .lines()
+                .map(normalize)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>();
+            if lines.first()? != description {
+                return None;
+            }
+            Some((card.then_some(parent), lines.join("\n\n")))
+        });
+    let (card, text) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let heading = |h: ElementRef| visible(h) && visible_heading(h, &empty) == title;
+    let confirmed = match card {
+        Some(c) => c
+            .child_elements()
+            .any(|h| h.value().name() == "h2" && heading(h)),
+        None => elements().any(|h| h.value().name() == "h1" && heading(h)),
+    };
+    if !confirmed {
+        return None;
+    }
+    // Unlabelled bodies also carry sustained prose. Two distinct long
+    // paragraphs are stronger evidence than a matching teaser. Repeated
+    // prompts and lists of short marketing labels do not qualify.
+    let mut paragraphs = article.text.lines().filter(|s| s.chars().nth(59).is_some());
+    if let Some(first) = paragraphs.next() {
+        if paragraphs.any(|line| line != first) {
+            return None;
+        }
+    }
+    // A matching summary is not evidence that the selected article is
+    // unrelated. Preserve prose already attributed to an editorial body.
+    let selected_prose = elements().filter(|p| p.value().name() == "p").any(|p| {
+        p.ancestors().filter_map(ElementRef::wrap).any(|a| {
+            a.value().name() == "article"
+                || article_body(a)
+                || named(a, "entry-content")
+                || named(a, "article-body")
+        }) && visible(p)
+            && !p
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|a| named(a, "collapse"))
+            && {
+                let line = visible_heading(p, &empty);
+                line.chars().nth(39).is_some() && article.text.contains(&line)
+            }
+    });
+    (!selected_prose).then_some(text)
+}
+
+// Next.js streams long strings separately. Decode only plain paragraphs
+// referenced by the matching story. Never execute script content.
+fn streamed(root: ElementRef, title: &str, description: &str) -> Option<String> {
+    let mut wire = String::new();
+    for code in root
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|s| s.value().name() == "script")
+        .flat_map(|s| s.text())
+    {
+        if let Some(raw) = code
+            .trim()
+            .strip_prefix("self.__next_f.push([1,")
+            .and_then(|s| s.strip_suffix("])"))
+        {
+            if raw.len() + wire.len() > 512 * 1024 {
+                return None;
+            }
+            wire.push_str(&serde_json::from_str::<String>(raw).ok()?);
+        }
+    }
+    let heading = format!("\"n_head\":{}", serde_json::to_string(title).ok()?);
+    let item = wire.split_once(&heading)?.1.split('}').next()?;
+    let key = item.split_once("\"n_details\":\"$")?.1.split('"').next()?;
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let prefix = format!("{key}:T");
+    let encoded = wire.lines().find_map(|line| line.strip_prefix(&prefix))?;
+    let (size, _) = encoded.split_once(',')?;
+    let length = usize::from_str_radix(size, 16).ok()?;
+    let start = wire.find(&format!("{prefix}{size},"))? + prefix.len() + size.len() + 1;
+    let raw = wire.get(start..)?.get(..length)?;
+    if raw.contains('<') || !raw.starts_with("&lt;p") {
+        return None;
+    }
+    let decoded = Html::parse_fragment(raw)
+        .root_element()
+        .text()
+        .collect::<String>();
+    let fragment = Html::parse_fragment(&decoded);
+    let mut lines = Vec::new();
+    for p in fragment.root_element().child_elements() {
+        if p.value().name() != "p"
+            || p.descendants()
+                .skip(1)
+                .filter_map(ElementRef::wrap)
+                .any(|e| e.value().name() != "strong" || e.value().attrs().next().is_some())
+            || p.attr("style").is_some_and(|s| s != "text-align:justify")
+            || p.attr("class").is_some()
+            || hidden_control(p)
+            || access_marker(p)
+        {
+            return None;
+        }
+        lines.push(normalize(&p.text().collect::<String>()));
+    }
+    (lines.len() > 1 && lines[0].starts_with(description)).then(|| lines.join("\n\n"))
+}
+
+fn anchored_sections(
+    heading: ElementRef,
+    article: &Article,
+    empty: &HashSet<&str>,
+) -> Option<String> {
+    let story = heading
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|e| e.value().name() == "article" || named(*e, "article-detail"))?;
+    let mut bodies = story
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|e| named(*e, "article-body"));
+    let body = bodies.next()?;
+    if bodies.next().is_some() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for p in body
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|e| matches!(e.value().name(), "p" | "h2" | "h3"))
+    {
+        if !p
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .take_while(|e| *e != body)
+            .any(|e| named(e, "text-paragraph"))
+        {
+            continue;
+        }
+        if std::iter::once(p)
+            .chain(p.ancestors().filter_map(ElementRef::wrap))
+            .any(|e| hidden(e, true, empty, false, false) || hidden_control(e) || access_marker(e))
+        {
+            continue;
+        }
+        let line = visible_heading(p, empty);
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    if lines.len() < 3 {
+        return None;
+    }
+    let text = lines.join("\n\n");
+
+    (!article.text.is_empty() && text.len() > article.text.len() && text.contains(&article.text))
+        .then_some(text)
+}
+
+// An affiliate URL list, a notification prompt or a succession of clipped
+// teasers may score better than prose. Replace only with a unique story
+// corroborated by publisher metadata and visible editorial markup.
+fn displaced(
+    root: ElementRef,
+    article: &Article,
+    title: &str,
+    description: &str,
+) -> Option<String> {
+    let empty = HashSet::new();
+    let visible = |e: ElementRef| {
+        std::iter::once(e)
+            .chain(e.ancestors().filter_map(ElementRef::wrap))
+            .all(|a| {
+                // A legacy ad container can surround the entire #story page.
+                let wrapper = a.value().name() == "div"
+                    && a.attr("id") == Some("zedo_ad_content")
+                    && a.attr("class") == Some("new_article_width")
+                    && a.attr("style").is_none()
+                    && a.child_elements().any(|c| c.attr("id") == Some("story"));
+                (wrapper || !hidden(a, true, &empty, false, false))
+                    && !access_marker(a)
+                    && !hidden_control(a)
+            })
+    };
+    let elements = || root.descendants().filter_map(ElementRef::wrap);
+    let text = |e| visible_heading(e, &empty);
+    let urls =
+        article.text.starts_with("https://") && article.text.matches("https://").nth(2).is_some();
+    let prompt = article.text.starts_with("Get notified") && article.text.len() < 180;
+    let cards = article
+        .text
+        .lines()
+        .filter(|s| s.ends_with("..."))
+        .nth(2)
+        .is_some();
+    if !urls && !prompt && !cards {
+        return None;
+    }
+    let mut matches = elements().filter(|e| {
+        if urls {
+            e.attr("id") == Some("ck-content")
+        } else if prompt {
+            named(*e, "ds-article-content-desc")
+        } else {
+            e.value().name() == "p"
+                && e.parent()
+                    .and_then(ElementRef::wrap)
+                    .is_some_and(|a| named(a, "markdown"))
+                && e.child_elements()
+                    .filter(|a| a.value().name() == "br")
+                    .nth(3)
+                    .is_some()
+        }
+    });
+    let body = matches.next()?;
+    if matches.next().is_some() || !visible(body) {
+        return None;
+    }
+    if cards && !urls && !prompt {
+        let lead = description.trim_end_matches('.');
+        lead.chars().nth(39)?;
+        // A place name in a link can split the opening sentence. Only a
+        // line break separates paragraphs, including in unspaced scripts.
+        let mut prose = String::new();
+        for child in body.children() {
+            if let Some(text) = child.value().as_text() {
+                prose.push_str(text);
+            } else if let Some(e) = ElementRef::wrap(child) {
+                match e.value().name() {
+                    "br" => prose.push('\0'),
+                    "a" if e.attr("href").is_some()
+                        && e.child_elements().next().is_none()
+                        && visible(e) =>
+                    {
+                        prose.extend(e.text());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        let lines = prose
+            .split('\0')
+            .map(normalize)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        return (lines.len() >= 3 && lines[0].starts_with(lead)).then(|| lines.join("\n\n"));
+    }
+    let headline = &article.title;
+    if headline.is_empty()
+        || !title.starts_with(headline)
+        || !elements().any(|e| {
+            matches!(e.value().name(), "h1" | "h2" | "h3") && visible(e) && text(e) == *headline
+        })
+    {
+        return None;
+    }
+    let lines = body
+        .child_elements()
+        .filter(|e| visible(*e))
+        .filter_map(|e| match e.value().name() {
+            "p" | "h2" | "h3" => Some(text(e)),
+            "figure" => e
+                .child_elements()
+                .find(|a| a.value().name() == "figcaption" && visible(*a))
+                .map(text),
+            _ => None,
+        })
+        .filter(|l| !l.is_empty() && !l.starts_with("Disclaimer:"))
+        .collect::<Vec<_>>();
+    let corroborated = if urls {
+        elements().any(|e| e.value().name() == "h4" && visible(e) && text(e) == description)
+    } else {
+        description.chars().nth(39).is_some()
+            && lines.iter().any(|s| {
+                s.replace('\'', "")
+                    .starts_with(&description.replace('\'', ""))
+            })
+    };
+    (corroborated && lines.len() >= 2 && lines.iter().map(String::len).sum::<usize>() > 400)
+        .then(|| lines.join("\n\n"))
+}
+
+pub(super) fn title_only(section: ElementRef) -> bool {
+    let mut children = section.child_elements();
+    children
+        .next()
+        .is_some_and(|h| heading_tag(h.value().name()) && named(h, "page_title"))
+        && children.next().is_none()
+        && section
+            .children()
+            .filter_map(|n| n.value().as_text())
+            .all(|t| t.trim().is_empty())
+}
+
+pub(super) fn trailing_gallery(heading: ElementRef, title: Option<&str>) -> bool {
+    heading
+        .next_siblings()
+        .filter_map(ElementRef::wrap)
+        .take_while(|p| p.value().name() == "p")
+        .skip(2)
+        .any(|p| {
+            !hidden_control(p)
+                && !access_marker(p)
+                && p.child_elements().nth(1).is_some()
+                && p.child_elements().all(|image| {
+                    image.value().name() == "img"
+                        && image.attr("alt") == title
+                        && title.is_some()
+                        && !hidden_control(image)
+                })
+        })
+}
+
+// A permalink to a feed entry can pin its report above a much longer,
+// unrelated story. Require agreement between URL, metadata and visible post.
+pub(super) fn pinned(doc: &Html, html: &str, url: &str, title: &str) -> Option<String> {
+    let root = doc.root_element();
+    let elements = || root.descendants().filter_map(ElementRef::wrap);
+    let mut canonical =
+        elements().filter(|e| e.value().name() == "link" && e.attr("rel") == Some("canonical"));
+    if title.is_empty()
+        || open_graph(root, "og:title")? != title
+        || canonical.next()?.attr("href")? != url
+        || canonical.next().is_some()
+    {
+        return None;
+    }
+    let mut pins = elements().filter(|e| named(*e, "sticky-post"));
+    let pin = pins.next()?;
+    if pins.next().is_some() {
+        return None;
+    }
+    let mut posts = pin
+        .child_elements()
+        .filter(|e| e.value().name() == "article");
+    let post = posts.next()?;
+    if posts.next().is_some() || recovery_locked(doc, html) || embedded_restricted(doc, html) {
+        return None;
+    }
+    let nodes = || post.descendants().filter_map(ElementRef::wrap);
+    let empty = HashSet::new();
+    let blocked = |e: ElementRef| {
+        hidden(e, true, &empty, false, false) || access_marker(e) || hidden_control(e)
+    };
+    let mut heads = nodes().filter(|e| matches!(e.value().name(), "h1" | "h2"));
+    let head = heads.next()?;
+    let mut bodies = nodes().filter(|e| named(*e, "markup"));
+    let body = bodies.next()?;
+    if heads.next().is_some()
+        || bodies.next().is_some()
+        || visible_heading(head, &empty) != title
+        || [head, body].into_iter().any(|e| {
+            std::iter::once(e)
+                .chain(e.ancestors().filter_map(ElementRef::wrap))
+                .any(blocked)
+        })
+    {
+        return None;
+    }
+    let lines: Vec<_> = body
+        .child_elements()
+        .filter(|p| {
+            p.value().name() == "p"
+                && !blocked(*p)
+                && !p.descendants().filter_map(ElementRef::wrap).any(blocked)
+        })
+        .map(|p| visible_heading(p, &empty))
+        .filter(|line| !line.is_empty())
+        .collect();
+    (lines.len() >= 2).then(|| lines.join("\n\n"))
+}
+
+// The answer's aria-hidden state is expected until its control opens it.
+// Access and advertising exclusions apply to both sides of the binding.
+fn blocked_panel(e: ElementRef) -> bool {
+    named(e, "hidden")
+        || named(e, "d-none")
+        || named(e, "paid-content")
+        || named(e, "ad")
+        || named(e, "related")
+        || named(e, "advertisement")
+        || access_marker(e)
+        || sponsored_element(e)
+        || [
+            "data-sponsored",
+            "data-premium",
+            "data-paid",
+            "data-paywall",
+            "data-paywall-wrapper",
+            "data-ad-slot",
+        ]
+        .iter()
+        .any(|k| e.attr(k).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prefer_corroborated_prose_over_unrelated_selections() {
+        let title = "Quarterly profits rose ten percent";
+        let lead = "The company made a larger profit than last year after expanding capacity.";
+        let prose = "The annual report included the revised projections for June. ".repeat(8);
+        for (winner,body) in [
+ ("https://a.test\nhttps://b.test\nhttps://c.test",format!("<h4>{lead}</h4><div id='ck-content'><p>Report</p><p>{prose}</p></div>")),
+ ("Get notified of the latest headlines!",format!("<div class='new_article_width' id='zedo_ad_content'><div id='story'><div class='ds-article-content-desc'><p>{lead}</p><p>{prose}</p></div></div></div>")),
+ ("One...\nTwo...\nThree...",format!("<div class='markdown'><p>{lead}<br><br>Report<br><br>{prose}</p></div>"))
+ ]{
+ let mut article=parse("", "en");
+ article.title=title.into();
+ article.text=winner.into();
+ let markup=format!("<meta property='og:title' content='{title}'><meta property='og:description' content='{lead}'><h1>{title}</h1><div>{body}</div>");
+ let recover_page=|s:&str|recover(&Html::parse_document(s),s,&article);
+ assert!(recover_page(&markup).unwrap().contains("revised projections"));
+ assert!(recover_page(&markup.replace("</h1><div>", "</h1><div hidden>")).is_none());
+ assert!(recover_page(&markup.replace(&format!("content='{lead}'"), "content='Other news'")).is_none());
+ }
+    }
+}

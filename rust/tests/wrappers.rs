@@ -1,0 +1,170 @@
+use emalpha_newspaper::parse;
+
+#[test]
+fn sharing_disabled_on_content_wrapper() {
+    let html = r#"<div class="entry-content no-share">
+        <p>The farmers harvested the last of the apples today.</p>
+        <div class="no-share share-links"><p>Share this story with your friends.</p></div>
+        <p>The orchard will reopen in the spring.</p></div>"#;
+    assert_eq!(parse(html, "en").text,
+        "The farmers harvested the last of the apples today.\n\nThe orchard will reopen in the spring.");
+}
+
+#[test]
+fn page_wide_form_can_contain_an_article() {
+    let html = r#"<form><p>Enter your name to get the latest news.</p>
+        <main><article><p>The city will open the bridge on Monday.</p></article></main>
+        <p>Sign up for the latest news today.</p></form>"#;
+    assert_eq!(
+        parse(html, "en").text,
+        "The city will open the bridge on Monday."
+    );
+    assert_eq!(
+        parse(
+            "<form><p>Enter your name to get the latest news.</p></form>",
+            "en"
+        )
+        .text,
+        ""
+    );
+}
+
+#[test]
+fn ad_column_layout_contains_main_story() {
+    let html = r#"<div class="page-inner layout-ads-2col">
+        <main><p>The library has opened a new wing for children.</p>
+        <div class="inline-ads"><p>Buy these books for your family today.</p></div>
+        <p hidden>This paragraph remains hidden.</p></main></div>"#;
+    assert_eq!(
+        parse(html, "en").text,
+        "The library has opened a new wing for children."
+    );
+}
+
+#[test]
+fn layout_modifiers_do_not_hide_the_story_or_unhide_widgets() {
+    let story = "The city will open the bridge on Monday.";
+    for layout in [
+        "with-share",
+        "has-share-float",
+        "have-share_sticky",
+        "wrapper--with-ads",
+        "row-with-ad",
+        "disable-ads",
+        "social-after-title",
+    ] {
+        let html = format!(
+            r#"<div class="entry-content {layout}">
+                <div class="share-links"><p>Please share this story with your friends.</p></div>
+                <p>{story}</p>
+                <div class="promo-with-ads"><p>Buy a new car at the store today.</p></div>
+                <div class="ads {layout}"><p>Take advantage of the offer today.</p></div>
+            </div>"#
+        );
+        assert_eq!(parse(&html, "en").text, story, "{layout}");
+    }
+}
+
+#[test]
+fn web_forms_postback_wraps_visible_prose() {
+    let html = r#"<form method="post"><input type="hidden" name="__VIEWSTATE">
+        <div><p>Heavy rain flooded the roads across the city.</p>
+        <label for="join">Subscribe to receive the latest news.</label>
+        <p hidden>The river was much higher last month.</p>
+        <p>Crews will reopen the bridge on Monday.</p></div>
+        <footer><p>Sign up for the latest local news.</p></footer></form>"#;
+    assert_eq!(
+        parse(html, "en").text,
+        "Heavy rain flooded the roads across the city.\n\nCrews will reopen the bridge on Monday."
+    );
+    assert!(parse(&html.replace("__VIEWSTATE", "csrf"), "en")
+        .text
+        .is_empty());
+}
+
+#[test]
+fn page_layout_classes_can_describe_widgets_elsewhere() {
+    let story = "The rail line will reopen in the spring.";
+    for layout in [
+        "has-vertical-ads",
+        "has-share-float-in",
+        "non-ad-column-l",
+        "layout-footer-gap",
+        "[--gap:var(--footer-ad-height)]",
+        "ad-layout",
+        "main-body-ad-wrapper",
+        "content--inline-ads",
+        "main-and-footer-wrapper",
+    ] {
+        let html = format!(
+            r#"<div class="{layout}"><main><h1>Rail service resumes</h1>
+            <div class="inline-ads"><p>Get your tickets for the concert today.</p></div>
+            <p>{story}</p></main></div>"#
+        );
+        assert_eq!(parse(&html, "en").text, story, "{layout}");
+        assert!(
+            parse(&html.replace("<div class", "<div hidden class"), "en")
+                .text
+                .is_empty()
+        );
+        assert!(
+            parse(&html.replace(layout, &format!("promo {layout}")), "en")
+                .text
+                .is_empty()
+        );
+    }
+    for widget in [
+        "ad-layout",
+        "main-body-ad-wrapper",
+        "slot--inline-ads",
+        "footer-wrapper",
+        "promo-has-vertical-ads",
+    ] {
+        let html = format!(r#"<div class="{widget}"><p>{story}</p></div>"#);
+        assert!(parse(&html, "en").text.is_empty(), "{widget}");
+    }
+}
+
+#[test]
+fn menu_visibility_flag_repeated_from_body_is_page_layout() {
+    let story = "The city has planted a hundred trees along the river.";
+    let html = format!(
+        r#"<body class="hidden_main_menu">
+        <section class="hidden_main_menu with_ad">
+          <div class="main_menu"><p>Visit the store for special offers today.</p></div>
+          <div class="article_body"><p>{story}</p></div>
+        </section></body>"#
+    );
+    assert_eq!(parse(&html, "en").text, story);
+    for menu in [
+        html.replace("body class", "body data-class"),
+        html.replace("with_ad", "promo"),
+        html.replace("<section", "<section hidden"),
+        html.replace("section", "nav"),
+    ] {
+        assert_eq!(parse(&menu, "en").text, "");
+    }
+}
+
+#[test]
+fn aspnet_hidden_field_container_marks_a_page_postback() {
+    let html = r#"<form method="POST">
+        <div class="aspNetHidden">
+            <input type="hidden" name="__EVENTTARGET">
+            <input type="hidden" name="__VIEWSTATE">
+        </div>
+        <div><p>The first train left the new station at sunrise.</p>
+        <p hidden>The operator withheld this draft.</p></div>
+        </form>"#;
+    assert_eq!(
+        parse(html, "en").text,
+        "The first train left the new station at sunrise."
+    );
+    for invalid in [
+        html.replace("aspNetHidden", "signup"),
+        html.replace("__VIEWSTATE", "csrf"),
+        html.replace("POST", "GET"),
+    ] {
+        assert!(parse(&invalid, "en").text.is_empty());
+    }
+}
