@@ -1523,6 +1523,24 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                     return false;
                 }
             }
+            // An ad display modifier can label the entire article body.
+            // Only ignore that modifier on a prose container. Other flags
+            // and embedded ad slots must still pass normal filtering.
+            if token == "ad-rewarddisp"
+                && e.value().name() == "div"
+                && named(e, "article-body")
+                && e.child_elements()
+                    .filter(|p| {
+                        p.value().name() == "p"
+                            && p.children()
+                                .filter_map(|n| n.value().as_text())
+                                .any(|text| text.trim().chars().nth(29).is_some())
+                    })
+                    .nth(2)
+                    .is_some()
+            {
+                return false;
+            }
             if retry && (ad_layout(e, token) || site_setting(e, token)) {
                 return false;
             }

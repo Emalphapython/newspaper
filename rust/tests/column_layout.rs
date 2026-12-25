@@ -67,3 +67,27 @@ fn repeated_share_columns_need_a_headline_and_prose() {
         assert!(!parse(&bad, "en").text.contains("twelve percent"));
     }
 }
+
+#[test]
+fn article_with_ad_display_modifier_keeps_prose_only() {
+    let page = "<div class='article-body ad-rewarddisp'><p>福井県は新しい経済計画を策定するため、地元の企業や専門家との意見交換を始めた。</p><div class='ad'><p>広告のお知らせです。詳しくはこちらをご覧ください。</p></div><p>新しい経済計画は来年度から五年間にわたって県内の企業の成長を支援する方針だ。</p><p>県は物価や賃金の上昇を踏まえて、今年度中に具体的な支援策を取りまとめる。</p></div>";
+    let text = parse(page, "ja").text;
+    assert!(
+        text.contains("福井県")
+            && text.contains("五年間")
+            && text.contains("支援策")
+            && !text.contains("広告"),
+        "{text}"
+    );
+    for bad in [
+        page.replace("article-body", "widget"),
+        page.replace("ad-rewarddisp", "ad-slot"),
+        page.replace("article-body", "article-body promo"),
+        page.replace(
+            "<div class='article-body",
+            "<div hidden class='article-body",
+        ),
+    ] {
+        assert!(parse(&bad, "ja").text.is_empty());
+    }
+}
