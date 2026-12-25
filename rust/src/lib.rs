@@ -1523,6 +1523,32 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                     return false;
                 }
             }
+            // A mixed text-and-ad column can wrap the whole WordPress story.
+            // Ignore just this layout suffix, never the individual ad slots.
+            if token
+                .strip_suffix("-texto-y-ads")
+                .or_else(|| token.strip_suffix("-text-and-ads"))
+                .is_some_and(|prefix| !prefix.is_empty() && !NOISE.is_match(prefix))
+                && e.value().name() == "div"
+                && e.ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|a| matches!(a.value().name(), "main" | "article"))
+                && e.child_elements().any(|block| {
+                    block
+                        .child_elements()
+                        .filter(|p| {
+                            p.value().name() == "p"
+                                && named(*p, "wp-block-paragraph")
+                                && p.children()
+                                    .filter_map(|n| n.value().as_text())
+                                    .any(|text| text.trim().chars().nth(29).is_some())
+                        })
+                        .nth(2)
+                        .is_some()
+                })
+            {
+                return false;
+            }
             // An ad display modifier can label the entire article body.
             // Only ignore that modifier on a prose container. Other flags
             // and embedded ad slots must still pass normal filtering.

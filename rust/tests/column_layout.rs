@@ -91,3 +91,24 @@ fn article_with_ad_display_modifier_keeps_prose_only() {
         assert!(parse(&bad, "ja").text.is_empty());
     }
 }
+
+#[test]
+fn mixed_text_and_ad_column_preserves_wordpress_prose() {
+    let page="<main><div class='columna-texto-y-ads'><div><p class='wp-block-paragraph'>El gobierno anunció nuevas medidas de apoyo para las empresas familiares.</p><div class='ad'><p>Compre ahora y consiga una oferta especial para toda la familia.</p></div><p class='wp-block-paragraph'>Los solicitantes podrán presentar la documentación desde el próximo lunes.</p><p class='wp-block-paragraph'>El plazo finalizará a mediados del mes de abril para todas las provincias.</p></div></div></main>";
+    let text = parse(page, "es").text;
+    assert!(
+        text.contains("gobierno")
+            && text.contains("lunes")
+            && text.contains("abril")
+            && !text.contains("Compre"),
+        "{text}"
+    );
+    for bad in [
+        page.replace("main", "section"),
+        page.replace("wp-block-paragraph", "banner"),
+        page.replace("columna-", "promo columna-"),
+        page.replace("texto-y-ads", "ads"),
+    ] {
+        assert!(!parse(&bad, "es").text.contains("gobierno"));
+    }
+}
