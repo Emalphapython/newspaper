@@ -1,0 +1,50 @@
+use emalpha_newspaper::parse;
+
+const REPORT: &str = "The central bank raised its policy rate to six percent on Friday after inflation climbed for three consecutive months.";
+
+#[test]
+fn isolated_widgets_do_not_count_as_reporting() {
+    for widget in [
+        "Listen to the latest songs , only on JioSaavn.com",
+        "Listen to the latest songs, only on Music.example",
+        "{{weatherDataItem.maxTemperature | decimalNumber:null:'floor'}}°C",
+        "{{forecast.low}} °F",
+        "התנתקות<br>האם אתה רוצה להתנתק?",
+        "האם אתה רוצה להתנתק?",
+    ] {
+        let empty = format!("<article><p>{widget}</p></article>");
+        assert!(parse(&empty, "").text.is_empty(), "{widget}");
+        let story = format!("<article><p>{widget}</p><p>{REPORT}</p></article>");
+        assert_eq!(parse(&story, "").text, REPORT, "{widget}");
+    }
+}
+
+#[test]
+fn inline_references_and_actual_temperatures_are_reporting() {
+    for text in [
+        "The forecast has been revised to 34°C as the heat wave spreads eastward.",
+        "The alert used {{forecast.low}} °F instead of the actual temperature.",
+        "Listen to the latest songs, only on Music.example was the slogan the regulator banned.",
+        "The login screen asked האם אתה רוצה להתנתק? before closing the session.",
+    ] {
+        let story = format!("<article><p>{text}</p><p>{REPORT}</p></article>");
+        assert!(parse(&story, "").text.contains(text), "{text}");
+    }
+}
+
+#[test]
+fn javascript_headline_tables_are_not_article_data() {
+    let table = "<table><thead><tr><th>Time</th><th data-name='News'>Latest stories</th></tr></thead>
+        <tbody><tr><td>06:13</td><td><span class='href' data-nid='23'>Unrelated airport closure</span></td></tr>
+        <tr><td>06:10</td><td><span class='href' data-nid='24'>City opens new library</span></td></tr></tbody></table>";
+    let page = format!("<article><p>{REPORT}</p>{table}</article>");
+    assert_eq!(parse(&page, "en").text, REPORT);
+    assert!(parse(table, "en").text.is_empty());
+    for data in [
+        page.replace("data-name='News'", "data-name='Event'"),
+        page.replace("class='href'", "class='value'"),
+        page.replace("data-nid='24'", "data-value='24'"),
+    ] {
+        assert!(parse(&data, "en").text.contains("City opens new library"));
+    }
+}
