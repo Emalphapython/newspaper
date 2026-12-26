@@ -204,3 +204,81 @@ fn bot_warnings_require_a_matching_challenge_title() {
     let report = format!("<title>Why bots get blocked</title><article><p>{warning}</p></article>");
     assert!(parse(&report, "en").text.contains(warning));
 }
+
+#[test]
+fn a_reprint_instruction_and_source_link_alone_are_not_reporting() {
+    let notice = "This copy is for your personal, non-commercial use only. Distribution and use of this material are governed by our Subscriber Agreement and by copyright law. For non-personal use or to order multiple copies, please contact Example Media Reprints at 1-800-555-0123 or visit www.example.org.";
+    let source = "https://example.org/releases/energy";
+    let news = "A court ruled on Friday that the publisher owes two million euros in damages.";
+    let read = |text: &str| parse(&format!("<article>{text}</article>"), "en").text;
+    for only in [
+        format!("<p>{notice}</p>"),
+        format!("<p>{notice}</p><p>{source}</p>"),
+    ] {
+        let result = read(&only);
+        assert!(result.is_empty(), "{result}");
+    }
+    for report in [
+        "住民の生活を支えるため、地方議会は水曜日に総額二十億円の補助金を可決した。",
+        "當地政府今天公布新的學校建設方案，撥款三千萬元，明年春季正式動工。",
+    ] {
+        let same_line = format!("<p>{notice}</p><p><a href='{source}'>{source}</a>{report}</p>");
+        assert!(read(&same_line).contains(report));
+    }
+    for paired in [
+        format!("<p>{notice}</p><p>{news}</p>"),
+        format!("<p>{notice} {news}</p>"),
+        format!("<p>{news}</p><p>{notice}</p>"),
+        format!("<p>{notice}</p><p>{source} {news}</p>"),
+        format!(
+            "<p>{}</p>",
+            notice.replace(
+                "For non-personal use",
+                &format!("{news} For non-personal use")
+            )
+        ),
+    ] {
+        assert!(read(&paired).contains(news), "{paired}");
+    }
+}
+
+#[test]
+fn a_detached_licensing_panel_cannot_outscore_a_sibling_report() {
+    let notice="This copy is for your personal, non-commercial use only. Distribution and use of this material are governed by our Subscriber Agreement and by copyright law. For non-personal use or to order multiple copies, please contact Local Reprints at 1-800-555-0123 or visit www.example.org.";
+    let news = "A court ruled on Friday that the publisher owes two million euros in damages.";
+    let read = |attr: &str| {
+        parse(
+            &format!(
+                "<article><div><p>{notice}</p></div><div {attr}><p>{news}</p></div></article>"
+            ),
+            "en",
+        )
+        .text
+    };
+    assert!(read("").contains(news));
+    for attr in [
+        "class=private",
+        "data-preview=true",
+        "data-status=draft",
+        "class=promoted",
+        "data-private=true",
+    ] {
+        let html=format!("<div {attr}><article><div><p>{notice}</p></div><div><p>{news}</p></div></article></div>");
+        assert!(!parse(&html, "en").text.contains(news), "{attr}");
+    }
+    let other = "The baseball team won the local championship after a year of intensive training.";
+    let multiple=format!("<article><div><p>{notice}</p></div><div><p>{news}</p></div></article><article><p>{other}</p><p>{other}</p></article>");
+    assert!(!parse(&multiple, "en").text.contains(other));
+    for attr in [
+        "hidden",
+        "class='related'",
+        "class='sponsored'",
+        "class='private'",
+        "id='promoted'",
+        "class='subscription-only'",
+        "data-access='paid'",
+        "class='ad-slot'",
+    ] {
+        assert!(!read(attr).contains(news), "{attr}");
+    }
+}

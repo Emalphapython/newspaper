@@ -6,6 +6,14 @@ use std::collections::HashSet;
 const OPEN: &str = "This article (“Article”) has been prepared by ";
 
 pub(super) fn strip(doc: &Html, text: &mut String, blocked: impl FnOnce() -> bool) {
+    if reprint_only(doc, text) {
+        *text = if blocked() {
+            String::new()
+        } else {
+            adjacent_story(doc, text).unwrap_or_default()
+        };
+        return;
+    }
     if !text.ends_with("without our prior consent.") {
         return;
     }
@@ -23,6 +31,33 @@ pub(super) fn strip(doc: &Html, text: &mut String, blocked: impl FnOnce() -> boo
     } else {
         *text = adjacent_story(doc, notice).unwrap_or_default();
     }
+}
+
+// A licensing notice alone is not a successful parse. Match the whole
+// instruction, optionally followed by one source URL. Even a single
+// extra sentence could be real reporting about the publisher.
+fn reprint_only(doc: &Html, text: &str) -> bool {
+    let Some(instructions) = text.strip_prefix(
+        "This copy is for your personal, non-commercial use only. Distribution and use of this material are governed by our Subscriber Agreement and by copyright law. For non-personal use or to order multiple copies, please contact ",
+    ) else {
+        return false;
+    };
+    static CONTACT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\A[A-Za-z0-9 &'-]{1,64} Reprints at [0-9+-]{7,22} or visit www\.[a-zA-Z0-9.-]+\.[a-zA-Z]+\.\z",
+        ).unwrap()
+    });
+    let Some((details, link)) = instructions.split_once("\n\n") else {
+        return CONTACT.is_match(instructions);
+    };
+    // URLs and a following CJK sentence need not have a space between
+    // them. The source link must occupy a distinct text node.
+    CONTACT.is_match(details)
+        && link.is_ascii()
+        && !link.contains(char::is_whitespace)
+        && url::Url::parse(link)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        && doc.root_element().text().any(|part| part.trim() == link)
 }
 
 // Require a known opening, risk warning and copyright close. An unknown
@@ -83,6 +118,48 @@ fn adjacent_story(doc: &Html, notice: &str) -> Option<String> {
         || !story.ancestors().filter_map(ElementRef::wrap).all(visible)
     {
         return None;
+    }
+    // A licensing panel can outscore a short sibling in the same article.
+    // Do not rescore the entire page: that could promote a different story.
+    if !notice.starts_with(OPEN) {
+        let article = panel.parent().and_then(ElementRef::wrap)?;
+        if !inside
+            || story.value().name() != "div"
+            || article.child_elements().count() != 2
+            || doc
+                .root_element()
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .filter(|n| n.value().name() == "article")
+                .nth(1)
+                .is_some()
+            || article.descendants().filter_map(ElementRef::wrap).any(|e| {
+                !matches!(e.value().name(), "article" | "div" | "p")
+                    || e.value().attrs().next().is_some()
+            })
+            || story.child_elements().any(|p| p.value().name() != "p")
+            || story
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|n| crate::unrelated_detail(n) || crate::embedded::conflicting_region(n, ""))
+        {
+            return None;
+        }
+        let body = story
+            .child_elements()
+            .map(|p| visible_heading(p, &empty))
+            .collect::<Vec<_>>()
+            .join(
+                "
+
+",
+            );
+        return (body.chars().filter(|c| c.is_alphabetic()).nth(23).is_some()
+            && body.ends_with(['.', '!', '?', '。', '！', '？'])
+            && !body.contains("://")
+            && !body.starts_with(OPEN)
+            && !reprint_only(doc, &body))
+        .then_some(body);
     }
     let paragraphs: Vec<_> = story
         .child_elements()

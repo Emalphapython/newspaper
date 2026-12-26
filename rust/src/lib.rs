@@ -8447,6 +8447,17 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     if article.text.is_empty() && locked {
         return article;
     }
+    let mut recovered_publication = None;
+    if article.text.is_empty()
+        && html.contains("</template>")
+        && html.contains("NewsArticle")
+        && !*embedded_blocked
+    {
+        if let Some((text, published)) = embedded::template_text(&doc, url) {
+            article.text = text;
+            recovered_publication = Some(published);
+        }
+    }
     if article.text.is_empty() && html.contains("-snap") && !*embedded_blocked {
         if let Some(text) = industry_body::snapshot(&doc) {
             article.text = text;
@@ -8477,7 +8488,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         && !*recovery_blocked
         && !*embedded_blocked
     {
-        if let Some(content) = embedded::flight_article(&doc, html, url) {
+        if let Some((content, _)) = embedded::flight_article(&doc, html, url, false) {
             let text = public_body(&content, &article.language);
             if open_graph(doc.root_element(), "og:description").is_some_and(|lead| {
                 lead.chars().count() >= 40 && text.starts_with(lead) && !article.text.contains(lead)
@@ -8487,18 +8498,22 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         }
     }
     if article.text.is_empty() && !*embedded_blocked {
-        if let Some(content) = published_post(&doc)
+        if let Some((content, publication)) = published_post(&doc)
             .or_else(|| structured_body(&doc, &article.title))
-            .or_else(|| embedded::flight_article(&doc, html, url))
+            .map(|text| (text, None))
+            .or_else(|| embedded::flight_article(&doc, html, url, true))
             .or_else(|| {
                 if markers.article {
-                    embedded::component_body(&doc, url, &article.title)
+                    embedded::component_body(&doc, url, &article.title).map(|text| (text, None))
                 } else {
                     None
                 }
             })
         {
             article.text = public_body(&content, &article.language);
+            if !article.text.is_empty() {
+                recovered_publication = publication;
+            }
             // Long structured bodies skip the short-summary stream fallback
             // below. A completed stream can still corroborate lost spacing.
             if may_stream && !locked && article.text.chars().nth(700).is_some() {
@@ -8972,6 +8987,9 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         || breadcrumb_only(&doc, &article.text)
     {
         article.text.clear();
+    }
+    if let Some(raw) = recovered_publication {
+        fill_publication(&mut article, raw);
     }
     if let Some(links) = links {
         if article.text.is_empty() && !challenge && !offer_only && !*embedded_blocked {
@@ -9971,6 +9989,15 @@ fn public_lead(doc: &Html, article: &Article) -> Option<String> {
 
 // A JSON string may decode into a second DOM with its own access
 // markers. Check that DOM too, without following any further payloads.
+// The consumer accepts undated articles. A verified old release must not
+// bypass its date filter just because the text was stored in page data.
+fn fill_publication(article: &mut Article, published: String) {
+    if !article.text.is_empty() && article.publish_date.is_none() {
+        article.publish_date = date::resolve("", std::slice::from_ref(&published));
+        article.dates.push(published);
+    }
+}
+
 fn public_body(content: &str, language: &str) -> String {
     let body = Html::parse_document(&format!("<article>{content}</article>"));
     if recovery_locked(&body, content) || embedded_restricted(&body, content) {
