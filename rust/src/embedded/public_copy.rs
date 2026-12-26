@@ -4,7 +4,7 @@ use crate::normalize;
 use scraper::{ElementRef, Html};
 use serde_json::Value;
 
-pub(super) fn structured_script(e: ElementRef) -> bool {
+pub(crate) fn structured_script(e: ElementRef) -> bool {
     super::active_script(e)
         && e.attr("type").is_some_and(|t| {
             t.split(';')
@@ -14,8 +14,11 @@ pub(super) fn structured_script(e: ElementRef) -> bool {
 }
 
 pub(crate) fn conflicting_region(e: ElementRef, url: &str) -> bool {
-    crate::restricted_region(e)
-        || crate::noneditorial_attributes(e)
+    crate::restricted_region(e) || conflicting_attributes(e, url)
+}
+
+pub(crate) fn conflicting_attributes(e: ElementRef, url: &str) -> bool {
+    crate::noneditorial_attributes(e)
         || matches!(
             e.value().name(),
             "aside" | "nav" | "footer" | "form" | "dialog" | "a" | "button" | "noscript"
@@ -32,7 +35,6 @@ pub(crate) fn conflicting_region(e: ElementRef, url: &str) -> bool {
                         | "restricted"
                         | "sponsored"
                         | "promoted"
-                        | "premium"
                 )
             })
         })
@@ -47,27 +49,29 @@ pub(crate) fn conflicting_region(e: ElementRef, url: &str) -> bool {
         })
 }
 
-pub(super) fn lead(doc: &Html, url: &str, title: &str, data: &Value) -> Option<String> {
+pub(crate) fn unique_meta<'a>(root: ElementRef<'a>, url: &str, name: &str) -> Option<&'a str> {
+    let mut aliases = root.descendants().filter_map(ElementRef::wrap).filter(|e| {
+        e.value().name() == "meta"
+            && ["property", "name"]
+                .iter()
+                .any(|k| e.attr(k).is_some_and(|v| v.eq_ignore_ascii_case(name)))
+    });
+    let e = aliases.next()?;
+    if conflicting_region(e, url)
+        || aliases.next().is_some()
+        || e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|n| matches!(n.value().name(), "template" | "noscript"))
+    {
+        return None;
+    }
+    e.attr("content")
+}
+
+pub(crate) fn lead(doc: &Html, url: &str, title: &str, data: &Value) -> Option<String> {
     let root = doc.root_element();
     let nodes = || root.descendants().filter_map(ElementRef::wrap);
-    let meta = |name: &str| {
-        let mut aliases = nodes().filter(|e| {
-            e.value().name() == "meta"
-                && ["property", "name"]
-                    .iter()
-                    .any(|k| e.attr(k).is_some_and(|v| v.eq_ignore_ascii_case(name)))
-        });
-        let e = aliases.next()?;
-        if conflicting_region(e, url)
-            || aliases.next().is_some()
-            || e.ancestors()
-                .filter_map(ElementRef::wrap)
-                .any(|n| matches!(n.value().name(), "template" | "noscript"))
-        {
-            return None;
-        }
-        e.attr("content")
-    };
+    let meta = |name: &str| unique_meta(root, url, name);
     let entity = &data["mainEntityOfPage"];
     let entity_matches = match entity {
         Value::String(v) => v == url,

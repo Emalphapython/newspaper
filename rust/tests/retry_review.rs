@@ -22,6 +22,7 @@ fn interstitials_leave_retry_available() {
         "Enable JavaScript and cookies to continue.",
         "Verifying that you are not a robot...",
         "Checking your browser before accessing the website.",
+        "IE 11 is not supported. For an optimal experience visit our site on another browser.",
         "正在进行安全检测...<br>系统正在检测当前网络环境，请耐心等待",
         "请遵守《互联网电子公告服务管理规定》及其他法律法规。<br>评论内容只代表网友个人观点，与本网站立场无关。",
         "Aby czytać nasze artykuły wyłącz AdBlocka/uBlocka lub dodaj wyjątek dla naszej domeny.",
@@ -39,6 +40,24 @@ fn challenge_words_do_not_suppress_reporting() {
     let news = "Access denied. The judge denied access to the files on Friday after a hearing.";
     let page = format!("<title>Access Denied</title><article><p>{news}</p></article>");
     assert_eq!(parse(&page, "en").text, news);
+    let article = "IE 11 is not supported. For an optimal experience visit our site on another browser. The warning appeared on all council sites after the update.";
+    assert_eq!(
+        parse(&format!("<article><p>{article}</p></article>"), "en").text,
+        article
+    );
+}
+
+#[test]
+fn preferred_source_widget_is_not_a_story() {
+    for call in [
+        "Add The City Times as your preferred source to see more of our stories on Google.",
+        "Add Daily News as your preferred source to<br>see more of our stories on Google.",
+    ] {
+        let page = format!("<div><p>{call}</p></div>");
+        assert!(parse(&page, "en").text.is_empty());
+        let real = format!("<article><p>{call} The paper announced this change following a dispute with its distributors.</p></article>");
+        assert!(parse(&real, "en").text.contains("distributors"));
+    }
 }
 
 #[test]

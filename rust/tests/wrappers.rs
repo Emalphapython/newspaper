@@ -1,6 +1,63 @@
 use emalpha_newspaper::parse;
 
 #[test]
+fn ad_columns_around_the_page_do_not_hide_verified_reporting() {
+    let title = "Parliament adopts the national water strategy";
+    let first = "The new strategy will protect the water supply of the coastal region for the next thirty years, the minister said.";
+    let second = "The first regional projects are due to begin in March with support from the national development fund.";
+    let third = "The council approved a budget of 12 million dollars to fund the repairs and voted to conduct a review in July.";
+    let page = format!(
+        r#"<meta property="og:title" content="{title}"><meta property="og:description" content="{first}">
+        <main><div class="container vertical-ad-con"><div class="row"><h1>{title}</h1>
+        <div class="article-body"><p>{first}</p><div class="ad-slot"><p>Apply for a discount today.</p></div>
+        <p>{second}</p><p>{third}</p></div></div></div></main>"#
+    );
+    let body = format!("{first}\n\n{second}\n\n{third}");
+    for layout in ["vertical-ad-con", "horizontal-ad-container"] {
+        let report = page.replace("vertical-ad-con", layout);
+        assert_eq!(parse(&report, "en").text, body);
+        let unrelated =
+            "The new government announced the election results at a separate event in the capital.";
+        for fragment in [
+            format!("<p data-private='true'>{unrelated}</p>"),
+            format!("<p><strong data-status='draft'>{unrelated}</strong></p>"),
+            format!("<section><h2>More news</h2><p>{unrelated}</p></section>"),
+            format!("<p itemid='https://news.example/other'>{unrelated}</p>"),
+        ] {
+            let injected = report.replace(&format!("<p>{third}"), &format!("{fragment}<p>{third}"));
+            assert_eq!(parse(&injected, "en").text, body);
+        }
+        for flag in [
+            r#""requiresLogin":true"#,
+            r#""isPublished":false"#,
+            r#""isDraft":true"#,
+        ] {
+            let flagged = format!(
+                r#"<script type="application/ld+json">{{"@type":"NewsArticle","headline":"{title}",{flag}}}</script>{report}"#
+            );
+            assert!(parse(&flagged, "en").text.is_empty());
+        }
+        for other in [
+            report
+                .replace("<main>", "<aside>")
+                .replace("</main>", "</aside>"),
+            report.replace("<h1>", "<h1>Other story "),
+            report.replace(
+                "class=\"article-body\"",
+                "class=\"article-body\" data-paid=\"true\"",
+            ),
+            report.replace("class=\"row\"", "class=\"row\" hidden"),
+            report.replace("class=\"row\"", "class=\"row sponsored\""),
+            report.replace("class=\"row\"", "class=\"row\" data-private=\"true\""),
+            report.replace("class=\"container ", "class=\"container ad-slot "),
+            report.replace(&format!("<p>{first}"), "<p>A different opening"),
+        ] {
+            assert!(!parse(&other, "en").text.contains(second), "{other}");
+        }
+    }
+}
+
+#[test]
 fn sharing_disabled_on_content_wrapper() {
     let html = r#"<div class="entry-content no-share">
         <p>The farmers harvested the last of the apples today.</p>

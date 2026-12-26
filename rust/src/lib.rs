@@ -1089,6 +1089,24 @@ fn layout_variable(token: &str) -> bool {
         || (token.ends_with(')') && token.contains(":pb-(--"))
 }
 
+// A full-height page shell can subtract a fixed footer or ad banner from
+// the viewport. Only that CSS utility is neutral, not other class tokens.
+fn viewport_height(e: ElementRef, token: &str) -> bool {
+    static HEIGHT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:[a-z0-9]+:)*min-h-\[calc\(100[dls]?vh-var\(--[a-zA-Z0-9_-]+(?:,0(?:px)?)?\)\)\]$",
+        )
+        .unwrap()
+    });
+    token.ends_with("))]")
+        && HEIGHT.is_match(token)
+        && e.value().name() == "div"
+        && e.value().classes().any(|c| c == token)
+        && e.child_elements().any(|n| n.value().name() == "main")
+        && !unrelated_detail(e)
+        && !restricted_region(e)
+}
+
 // A dateline outside the layout can prevent the empty-body retry. On the
 // first pass require a distinct story region and sustained prose inside it.
 fn story_column(e: ElementRef, token: &str) -> bool {
@@ -1408,6 +1426,7 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
         && value.split_ascii_whitespace().any(|token| {
             if (token.len() != value.len() && !NOISE.is_match(token))
                 || layout_variable(token)
+                || viewport_height(e, token)
                 || commentary_taxonomy(e, token)
             {
                 return false;
@@ -5964,11 +5983,12 @@ fn chronological_columns(
     (blocks.len() >= 3 && blocks.contains(&winner.id()) && prose >= 2).then_some(blocks)
 }
 
+static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[-_\s])(?:restricted|paid|paywall(?:ed)?|lock(?:ed)?|(?:subscriber|subscription|member)s?[-_](?:only|required))(?:$|[-_\s])").unwrap()
+});
+
 // Extra reporting must be clearly public, including its enclosing region.
 fn restricted_region(e: ElementRef) -> bool {
-    static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|[-_\s])(?:restricted|paid|paywall(?:ed)?|lock(?:ed)?|(?:subscriber|subscription|member)s?[-_](?:only|required))(?:$|[-_\s])").unwrap()
-    });
     access_marker(e)
         || id_or_class(e).any(|s| RESTRICTED.is_match(s) || ACCESS.is_match(s))
         || e.value().attrs().any(|(key, value)| {
@@ -8422,6 +8442,9 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     if article.text.eq_ignore_ascii_case("what to read next") {
         article.text.clear();
     }
+    if markers.video_object && video_synopsis::consent_only(&doc, &article.text) {
+        article.text.clear();
+    }
     let may_stream = article.text.chars().nth(700).is_none() && markers.react_stream;
     let locked = (article.text.is_empty() || may_stream) && *recovery_blocked;
     if markers.video_object
@@ -8429,8 +8452,11 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         && !*recovery_blocked
         && !*embedded_blocked
     {
-        if let Some(text) = video_synopsis::extract(&doc, url) {
+        if let Some((text, uploaded)) = video_synopsis::extract(&doc, url) {
             article.text = text;
+            if let Some(date) = uploaded {
+                fill_publication(&mut article, date);
+            }
         }
     }
     if may_stream
@@ -8597,6 +8623,16 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
                 parse_document(&body, "", &article.language, &HashSet::new(), false).text;
         }
     }
+    if article.text.is_empty()
+        && markers.ad_columns
+        && markers.article_body_class
+        && !locked
+        && !*embedded_blocked
+    {
+        if let Some(text) = public_previews::ad_column(&doc, url, &article) {
+            article.text = text;
+        }
+    }
     // Participation rules can win over an article inside an inert form.
     if (article.text.is_empty() || comment_notice(&article.text))
         && layout_retry_allowed(&doc, html)
@@ -8670,6 +8706,20 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     {
         if let Some(lead) = public_lead(&doc, &article) {
             article.text = lead;
+        }
+    }
+    if markers.first_element && !article.text.is_empty() && article.text.len() < 3000 {
+        if let Some(text) = public_previews::named_deck(&doc, url, &article) {
+            article.text = text;
+        }
+    }
+    if markers.markdown
+        && (markers.article_body_class || markers.article_body)
+        && !article.text.is_empty()
+        && !*recovery_blocked
+    {
+        if let Some(text) = public_previews::markdown(&doc, url, &article) {
+            article.text = text;
         }
     }
     if !locked && !article.text.is_empty() && markers.preview_sections {
@@ -10394,6 +10444,14 @@ fn standalone_widget(text: &str) -> bool {
         return false;
     }
     match text.as_bytes().first() {
+        Some(b'A') if text.starts_with("Add ") => normalize(text)
+            .trim_end_matches('.')
+            .strip_suffix(" as your preferred source to see more of our stories on Google")
+            .and_then(|s| s.strip_prefix("Add "))
+            .is_some_and(|s| {
+                s.chars().any(char::is_alphabetic)
+                    && s.chars().all(|c| c.is_alphanumeric() || " &-'".contains(c))
+            }),
         Some(b'{') if text.starts_with("{{") => {
             let Some((reading, unit)) = text[2..].split_once("}}") else {
                 return false;
@@ -10480,6 +10538,7 @@ fn interstitial(text: &str) -> bool {
             | "please verify you are human to continue"
             | "verifying that you are not a robot"
             | "checking your browser before accessing the website"
+            | "ie 11 is not supported. for an optimal experience visit our site on another browser"
             | "please prove that you are human"
             | "verifying you are human. this may take a few seconds"
             | "the page you are looking for is not found. click here to return to homepage"

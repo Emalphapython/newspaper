@@ -3,6 +3,367 @@ use super::{
     HashSet, Html, RESTRICTED,
 };
 
+// Detached public lines must include no alternative owner or access signal.
+// The document itself can be labelled "story premium" while the headline
+// remains public. Never extend that exception to an article or its children.
+fn contested(n: ElementRef, url: &str) -> bool {
+    let page = n.value().name() == "body"
+        && named(n, "story")
+        && named(n, "premium")
+        && n.value()
+            .attrs()
+            .all(|(k, _)| matches!(k, "class" | "tpl" | "itemscope" | "itemtype"));
+    n.attr("data-article-id").is_some()
+        || super::embedded::conflicting_attributes(n, url)
+        || id_or_class(n).any(|s| super::NOISE.is_match(s))
+        || hidden(n, true, &HashSet::new(), false, false)
+        || if page {
+            n.value()
+                .classes()
+                .any(|c| c != "premium" && (RESTRICTED.is_match(c) || super::ACCESS.is_match(c)))
+        } else {
+            super::unrelated_detail(n) || super::restricted_region(n)
+        }
+}
+
+fn distinct_detail(line: &str, selected: &str) -> bool {
+    let core = line.trim_end_matches(|c: char| {
+        c.is_whitespace() || c.is_ascii_punctuation() || matches!(c, '。' | '…')
+    });
+    let lower = line.to_ascii_lowercase();
+    core.chars().nth(49).is_some()
+        && !selected.contains(core)
+        && !super::interstitial(line)
+        && !(lower.starts_with("subscribe to ")
+            || lower.starts_with("get ") && lower.contains("subscription"))
+}
+
+// A separate headline or article boundary ends the current story. A
+// newsletter form can have its own heading between the title and the body.
+fn consecutive(root: ElementRef, from: ElementRef, to: ElementRef) -> bool {
+    let owner = |e: ElementRef| {
+        e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .find(|a| matches!(a.value().name(), "article" | "main" | "body"))
+            .map(|n| n.id())
+    };
+    if owner(from) != owner(to) {
+        return false;
+    }
+    for n in root
+        .descendent_elements()
+        .skip_while(|n| *n != from)
+        .skip(1)
+    {
+        if n == to {
+            return true;
+        }
+        if n.value().name() == "article"
+            || named(n, "story-divider")
+            || named(n, "related")
+            || n.attr("data-article-id").is_some()
+            || n.attr("itemid").is_some()
+            || (super::heading_tag(n.value().name()) || n.attr("role") == Some("heading"))
+                && !n
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|e| e.value().name() == "form")
+        {
+            return false;
+        }
+    }
+    false
+}
+
+// Some page grids name the entire layout for the ad column. Collect only
+// the public paragraphs directly inside the verified story.
+pub(super) fn ad_column(doc: &Html, url: &str, article: &super::Article) -> Option<String> {
+    use super::embedded;
+    let root = doc.root_element();
+    let title = embedded::unique_meta(root, url, "og:title")?;
+    let description =
+        embedded::unique_meta(root, url, "og:description")?.trim_end_matches(['.', '…', ' ']);
+    if description.chars().nth(59).is_none()
+        || title.is_empty()
+        || title != article.title
+        || !url.is_empty() && embedded::conflicting_url(root, url)
+    {
+        return None;
+    }
+    let mut bodies = root
+        .descendent_elements()
+        .filter(|e| named(*e, "article-body"));
+    let body = bodies.next()?;
+    if bodies.next().is_some() || body.value().name() != "div" {
+        return None;
+    }
+    let layout = |c: &str| {
+        matches!(
+            c,
+            "vertical-ad-con"
+                | "horizontal-ad-con"
+                | "vertical-ad-container"
+                | "horizontal-ad-container"
+        )
+    };
+    let grid = body.ancestors().filter_map(ElementRef::wrap).find(|e| {
+        e.value().name() == "div"
+            && named(*e, "container")
+            && e.value().classes().any(layout)
+            && e.parent()
+                .and_then(ElementRef::wrap)
+                .is_some_and(|n| n.value().name() == "main")
+    })?;
+    let mut headings = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1");
+    let heading = headings.next()?;
+    if headings.next().is_some()
+        || !heading.ancestors().any(|n| n.id() == grid.id())
+        || super::visible_heading(heading, &HashSet::new()) != title
+        || !consecutive(root, heading, body)
+        || embedded::disputed_publication(root)
+    {
+        return None;
+    }
+    for e in [body, heading] {
+        if e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .chain([e])
+            .any(|n| {
+                if n == grid {
+                    super::unrelated_detail(n)
+                        || embedded::conflicting_region(n, url)
+                        || n.value().classes().any(|c| c != "container" && !layout(c))
+                } else {
+                    contested(n, url)
+                }
+            })
+        {
+            return None;
+        }
+    }
+    let mut paragraphs = Vec::new();
+    for p in body.child_elements() {
+        if super::heading_tag(p.value().name()) || p.value().name() == "article" {
+            break;
+        }
+        if p.value().name() != "p"
+            || p.descendent_elements().any(|n| {
+                contested(n, url)
+                    || n != p && !matches!(n.value().name(), "strong" | "b" | "span" | "i" | "em")
+            })
+        {
+            continue;
+        }
+        let line = normalize(&p.text().collect::<String>());
+        if !line.is_empty() && !super::interstitial(&line) {
+            paragraphs.push(line);
+        }
+    }
+    (paragraphs.first()?.starts_with(description)
+        && paragraphs
+            .iter()
+            .filter(|s| s.chars().nth(59).is_some())
+            .nth(2)
+            .is_some())
+    .then(|| paragraphs.join("\n\n"))
+}
+
+// A public subheading may be separated from the first paragraph by several
+// columns. Require both the page identity and a selected, visible preview.
+// Never follow the teaser into the restricted sibling.
+pub(super) fn named_deck(doc: &Html, url: &str, article: &super::Article) -> Option<String> {
+    use super::{embedded, has_itemprop, next_element};
+    let root = doc.root_element();
+    let canonical = embedded::unique_meta(root, url, "og:url")?;
+    if url.is_empty()
+        || canonical.trim_end_matches('/') != url.trim_end_matches('/')
+        || embedded::conflicting_url(root, canonical)
+        || embedded::unique_meta(root, url, "og:title")? != article.title
+    {
+        return None;
+    }
+    let mut headings = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1");
+    let title = headings.next()?;
+    let sub = next_element(title)?;
+    if headings.next().is_some()
+        || !has_itemprop(title, "name")
+        || normalize(&title.text().collect::<String>()) != article.title
+        || sub.value().name() != "h2"
+        || !has_itemprop(sub, "name")
+        || sub.child_elements().next().is_some()
+    {
+        return None;
+    }
+    let mut anchors = root
+        .descendent_elements()
+        .filter(|n| n.attr("id") == Some("first-element"));
+    let anchor = anchors.next()?;
+    if anchors.next().is_some()
+        || anchor.value().name() != "p"
+        || !anchor
+            .next_siblings()
+            .filter_map(ElementRef::wrap)
+            .take(2)
+            .any(|n| named(n, "paywall"))
+    {
+        return None;
+    }
+    if !consecutive(root, sub, anchor) {
+        return None;
+    }
+    let opening = normalize(&anchor.text().collect::<String>());
+    opening.chars().nth(39)?;
+    let deck = normalize(&sub.text().collect::<String>());
+    if sub.attr("role") == Some("complementary") && article.text == format!("{deck}\n\n{opening}") {
+        return Some(opening);
+    }
+    for e in [title, sub, anchor] {
+        if e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .chain([e])
+            .any(|n| contested(n, url))
+        {
+            return None;
+        }
+    }
+    if article.text == deck
+        && anchor.child_elements().next().is_none()
+        && distinct_detail(&opening, &deck)
+        && !opening.contains(&deck)
+    {
+        return Some(format!("{deck}\n\n{opening}"));
+    }
+    (deck.chars().count() <= 500
+        && article.text.split("\n\n").any(|p| p == opening)
+        && distinct_detail(&deck, &article.text)
+        && !deck.contains(&opening)
+        && deck != article.title)
+        .then(|| format!("{deck}\n\n{}", article.text))
+}
+
+// Match two consecutive selected paragraphs before inserting an opening
+// from the same story. Neither the article headline nor the published deck
+// can by itself identify the report in a second, unrelated column.
+pub(super) fn markdown(doc: &Html, url: &str, article: &super::Article) -> Option<String> {
+    use super::{article_body, next_element};
+    let root = doc.root_element();
+    let mut editors = root.descendent_elements().filter(|n| named(*n, "markdown"));
+    let editor = editors.next()?;
+    if editors.next().is_some()
+        || super::embedded::unique_meta(root, url, "og:title")?
+            .split(" | ")
+            .next()?
+            != article.title
+        || !url.is_empty() && super::embedded::conflicting_url(root, url)
+        || root.descendent_elements().any(|n| {
+            n.value().name() == "meta"
+                && n.attr("name") == Some("og:url")
+                && n.attr("content") != Some(url)
+        })
+        || super::embedded::disputed_publication(root)
+    {
+        return None;
+    }
+    let mut paragraphs = editor.child_elements();
+    let first = paragraphs.next().filter(|n| n.value().name() == "p")?;
+    let second = paragraphs.next().filter(|n| n.value().name() == "p")?;
+    let parent = editor.parent().and_then(ElementRef::wrap)?;
+    let wrapper = if parent.value().name() == "div" && parent.child_elements().nth(1).is_none() {
+        parent
+    } else {
+        editor
+    };
+    let region = wrapper.parent().and_then(ElementRef::wrap)?;
+    let owner = region.parent().and_then(ElementRef::wrap)?;
+    let lead = region.child_elements().next()?;
+    let relative = std::cell::LazyCell::new(|| {
+        if root
+            .descendent_elements()
+            .any(|n| n.value().name() == "base")
+        {
+            return None;
+        }
+        let base = url::Url::parse(url).ok()?;
+        Some(base[url::Position::BeforePath..].to_owned())
+    });
+    if owner.value().name() != "article"
+        || owner
+            .descendent_elements()
+            .filter(|n| n.value().name() == "h1")
+            .count()
+            != 1
+        || !owner.child_elements().any(|n| {
+            n.value().name() == "h1" && super::visible_heading(n, &HashSet::new()) == article.title
+        })
+        || owner.ancestors().filter_map(ElementRef::wrap).any(|n| {
+            let target = n
+                .attr("data-url")
+                .filter(|p| {
+                    p.starts_with('/') && !p.starts_with("//") && relative.as_deref() == Some(*p)
+                })
+                .unwrap_or(url);
+            super::unrelated_detail(n) || super::embedded::conflicting_region(n, target)
+        })
+        || !(article_body(region)
+            || region
+                .value()
+                .classes()
+                .any(|s| s == "article-body" || s.ends_with("-article-body")))
+        || lead.value().name() != "p"
+        || next_element(lead)? != wrapper
+        || lead
+            .descendants()
+            .chain(first.descendants())
+            .chain(second.descendants())
+            .chain(first.ancestors().take_while(|n| n.id() != owner.id()))
+            .chain([*owner])
+            .filter_map(ElementRef::wrap)
+            .any(|n| contested(n, url))
+        || lead
+            .descendent_elements()
+            .filter(|n| *n != lead)
+            .any(|n| !matches!(n.value().name(), "strong" | "span" | "b" | "em" | "i"))
+    {
+        return None;
+    }
+    let plain = |n: ElementRef| normalize(&n.text().collect::<String>());
+    let full = plain(lead);
+    // A bold standfirst can be repeated verbatim as a complete paragraph.
+    // Keep a distinct continuation when only that first sentence repeats.
+    let value = lead
+        .child_elements()
+        .next()
+        .filter(|n| matches!(n.value().name(), "b" | "strong"))
+        .map(plain)
+        .filter(|s| s.ends_with(['.', '?', '!', '。']) && article.text.lines().any(|p| p == s))
+        .and_then(|s| full.strip_prefix(&s))
+        .map(str::trim_start)
+        .unwrap_or(&full);
+    let head = plain(first);
+    let tail = plain(second);
+    if !distinct_detail(value, &article.text)
+        || normalize(&article.text).contains(value)
+        || value.contains(&head) && value.contains(&tail)
+        || head.chars().nth(39).is_none()
+        || tail.chars().nth(39).is_none()
+    {
+        return None;
+    }
+    let pair = format!("{head}\n\n{tail}");
+    let mut anchors = article.text.match_indices(&pair);
+    let (offset, _) = anchors.next()?;
+    if anchors.next().is_some() || (offset != 0 && !article.text[..offset].ends_with("\n\n")) {
+        return None;
+    }
+    let mut result = article.text.clone();
+    result.insert_str(offset, &format!("{value}\n\n"));
+    Some(result)
+}
+
 // Only replace an empty result or text entirely accounted for by the offer.
 fn contains_lines(panel: ElementRef, selected: &str) -> bool {
     // Inline emphasis may split punctuation from a word, and buttons

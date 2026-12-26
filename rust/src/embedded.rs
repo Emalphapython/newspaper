@@ -376,7 +376,10 @@ pub(crate) fn route_post(doc: &Html, url: &str) -> Option<(String, String)> {
 
 mod linked_story;
 mod public_copy;
-pub(crate) use public_copy::conflicting_region;
+pub(crate) use public_copy::{
+    conflicting_attributes, conflicting_region, lead as verified_lead, structured_script,
+    unique_meta,
+};
 mod public_template;
 pub(crate) use public_template::template_text;
 
@@ -992,6 +995,32 @@ pub(crate) fn next_post(doc: &Html, url: &str, language: &str) -> Option<String>
             .join("\n\n");
     }
     text.starts_with(lead).then_some(text)
+}
+
+// On a page with no selected body, don't recover copy from a draft or a
+// report that declares a subscription or login requirement in JSON-LD.
+pub(super) fn disputed_publication(root: ElementRef) -> bool {
+    root.descendent_elements()
+        .filter(|n| public_copy::structured_script(*n))
+        .any(|script| {
+            let Some(raw) = script.text().next().filter(|s| s.len() <= 262144) else {
+                return true;
+            };
+            let Ok(data) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return true;
+            };
+            data.as_array()
+                .or_else(|| data["@graph"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(&data))
+                .iter()
+                .any(|v| {
+                    unpublished_or_restricted(v)
+                        || v.get("requiresLogin").is_some_and(|x| x != false)
+                        || v.get("status")
+                            .is_some_and(|x| x != "published" && x != "publish")
+                })
+        })
 }
 
 pub(super) fn unpublished_or_restricted(item: &serde_json::Value) -> bool {
