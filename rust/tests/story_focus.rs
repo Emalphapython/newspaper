@@ -54,3 +54,31 @@ fn a_subscription_package_is_not_a_story() {
     );
     assert!(parse(&html, "en").text.is_empty());
 }
+
+#[test]
+fn incomplete_panels_still_take_precedence_over_a_photo_story() {
+    let photos = (0..3)
+        .map(|i| format!("<div data-type='simpleimage'><figure><img src='image'><figcaption><p>{MORE} Photo {i}.</p></figcaption></figure></div>"))
+        .collect::<String>();
+    let continuation =
+        "Factory managers said a new shift would create another forty jobs next spring.";
+    let gallery = format!(
+        "<meta property='og:title' content='{TITLE}'><meta property='og:description' content='{LEAD}'>
+         <div class='photostory-view'><h1>{TITLE}</h1><div data-role='sapo'>{LEAD}</div>
+         <div class='entry-body' data-role='content'>{photos}<div><p>{continuation}</p></div></div></div>"
+    );
+    let recovered = parse(&gallery, "en").text;
+    assert!(recovered.ends_with("Photo 2."));
+    // The gallery activates panel recovery even without article-summary or c-expandable.
+    for panel in [
+        "<div class='login-signage'></div>",
+        "<div class='o-lt-show__main'><div class='c-collapse__content'></div></div>",
+    ] {
+        let text = parse(&format!("{gallery}{panel}"), "en").text;
+        assert_eq!(
+            text,
+            format!("{recovered}\n\n{continuation}"),
+            "{panel}: {text}"
+        );
+    }
+}

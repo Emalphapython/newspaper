@@ -37,10 +37,7 @@ impl<'a> Payload<'a> {
     }
 }
 
-pub(super) fn recover(doc: &Html, html: &str, url: &str) -> Option<String> {
-    if !html.contains("data-nuxt-data") && !html.contains("__NUXT_DATA__") {
-        return None;
-    }
+pub(super) fn recover(doc: &Html, url: &str) -> Option<String> {
     let root = doc.root_element();
     let (_, path) = url.strip_prefix("https://")?.split_once('/')?;
     let slug = path.strip_prefix("news/")?;

@@ -22,7 +22,6 @@ pub(super) fn is_editorial(body: ElementRef<'_>, token: &str) -> bool {
     };
     matches!(device, "sp" | "pc" | "mobile" | "desktop")
         && matches!(slot, "article_body" | "article_body_tcd")
-        && named(body, token)
         && named(body, "article-body")
         && body.child_elements().any(|e| e.value().name() == "p")
         && body

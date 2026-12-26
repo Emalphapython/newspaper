@@ -1,7 +1,4 @@
-use super::{
-    access_marker, hidden, named, normalize, open_graph, unrelated_detail, ElementRef, HashSet,
-    Html,
-};
+use super::{hidden, named, normalize, open_graph, unrelated_detail, ElementRef, HashSet, Html};
 
 // Only displace a result consisting entirely of list items in one non-story panel.
 fn owns(panel: ElementRef, selected: &str) -> bool {
@@ -13,7 +10,7 @@ fn owns(panel: ElementRef, selected: &str) -> bool {
 }
 
 fn unsafe_node(e: ElementRef) -> bool {
-    access_marker(e) || unrelated_detail(e) || hidden(e, true, &HashSet::new(), false, false)
+    unrelated_detail(e) || hidden(e, true, &HashSet::new(), false, false)
 }
 
 fn public(e: ElementRef) -> bool {
@@ -125,6 +122,7 @@ mod tests {
             "data-paid='true'",
             "class='ad'",
             "class='premium'",
+            "class='report-locked'",
         ] {
             assert_eq!(
                 run(&page.replace("<p>", &format!("<p {attr}>")), plan),

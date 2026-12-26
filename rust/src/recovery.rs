@@ -15,10 +15,7 @@ fn paragraphs(e: ElementRef) -> Vec<String> {
                 || super::sponsored_element(n)
                 || access_marker(n)
                 || hidden(n, true, &segments, false, false)
-                || matches!(
-                    n.value().name(),
-                    "aside" | "nav" | "footer" | "form" | "script" | "style"
-                )
+                || matches!(n.value().name(), "aside" | "footer" | "form")
         })
         || related_paragraph(e)
     {

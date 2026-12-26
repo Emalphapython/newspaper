@@ -16,7 +16,7 @@ fn one<'a>(root: ElementRef<'a>, test: impl Fn(ElementRef<'a>) -> bool) -> Optio
             .any(|e| {
                 access_marker(e)
                     || hidden(e, true, &segments, false, false)
-                    || matches!(e.value().name(), "aside" | "nav")
+                    || e.value().name() == "aside"
             })
     {
         return None;

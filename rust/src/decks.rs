@@ -35,7 +35,7 @@ fn context_prose(
                 })
             || hidden(n, true, segments, false, false)
             || (n.value().name() == "a" && !inline)
-            || matches!(n.value().name(), "aside" | "nav" | "footer" | "form")
+            || matches!(n.value().name(), "aside" | "footer" | "form")
     };
     if std::iter::once(e)
         .chain(e.ancestors().filter_map(ElementRef::wrap))
@@ -309,7 +309,7 @@ pub(super) fn panels(doc: &scraper::Html, text: &str) -> Option<String> {
                 .any(|e| {
                     hidden(e, true, &empty, false, false)
                         || blocked(e)
-                        || matches!(e.value().name(), "aside" | "dialog" | "nav" | "footer")
+                        || matches!(e.value().name(), "aside" | "footer")
                 })
         {
             return None;
@@ -1099,7 +1099,7 @@ fn fill_gap(
                         || super::sponsored_element(n)
                         || named(n, "promo")
                         || named(n, "related")
-                        || matches!(n.value().name(), "aside" | "nav" | "footer" | "form")
+                        || matches!(n.value().name(), "aside" | "footer" | "form")
                 })
             || p.child_elements()
                 .any(|n| n.value().name() != "a" || n.child_elements().next().is_some())
@@ -1147,6 +1147,21 @@ fn fill_gap(
     if prev.value().name() == "p" && before.chars().nth(39).is_some() {
         if let Some(pos) = text.find(&format!("{before}\n\n{after}")) {
             text.insert_str(pos + before.len(), &format!("\n\n{line}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    #[test]
+    fn glossary_panels_ignore_navigation_and_dialogs() {
+        let lead = "Researchers studied the effects of increased funding on transit services over three years.";
+        for tag in ["div", "nav", "dialog"] {
+            let doc = scraper::Html::parse_document(&format!(
+                "<meta property='og:description' content='{lead}'><main><{tag}><div data-glossary-root class='prose'><p>{lead}</p><p>Additional details.</p></div></{tag}></main>"
+            ));
+            assert_eq!(panels(&doc, lead).is_some(), tag == "div", "{tag}");
         }
     }
 }

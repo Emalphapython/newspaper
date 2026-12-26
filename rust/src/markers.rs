@@ -3,24 +3,30 @@
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use std::sync::LazyLock;
 
-// Keep field names and search patterns in the same order by construction.
-// Overlapping matches are essential, for example "<figure" and "figure".
+// Alternatives that always trigger the same rule share a flag. Keep
+// independent flags for literals also used in more specific conditions.
 macro_rules! layout_markers {
-    ($($field:ident: $literal:literal,)+) => {
-        const PATTERNS: &[&str] = &[$($literal,)+];
+    ($($field:ident: $($literal:literal)|+,)+) => {
+        const GROUPS: &[&[&str]] = &[$(&[$($literal,)+],)+];
         pub(super) struct Markers { $(pub(super) $field: bool,)+ }
 
         impl Markers {
             pub(super) fn scan(html: &str) -> Self {
-                static INDEX: LazyLock<AhoCorasick> = LazyLock::new(|| {
-                    AhoCorasick::builder()
+                static INDEX: LazyLock<(AhoCorasick, Vec<usize>)> = LazyLock::new(|| {
+                    let groups = GROUPS.iter().enumerate()
+                        .flat_map(|(id, literals)| std::iter::repeat_n(id, literals.len()))
+                        .collect();
+                    let matcher = AhoCorasick::builder()
                         .kind(Some(AhoCorasickKind::DFA))
-                        .build(PATTERNS)
-                        .expect("fixed layout markers must compile")
+                        .build(GROUPS.iter().copied().flatten())
+                        .expect("fixed layout markers must compile");
+                    (matcher, groups)
                 });
-                let mut found = [false; PATTERNS.len()];
-                for hit in INDEX.find_overlapping_iter(html) {
-                    found[hit.pattern().as_usize()] = true;
+                let (matcher, groups) = &*INDEX;
+                let mut found = [false; GROUPS.len()];
+                // Overlapping matches can trigger different rules, e.g. "figcaption" and "<figcaption".
+                for hit in matcher.find_overlapping_iter(html) {
+                    found[groups[hit.pattern().as_usize()]] = true;
                 }
                 let [$($field,)+] = found;
                 Self { $($field,)+ }
@@ -29,11 +35,12 @@ macro_rules! layout_markers {
 
         #[test]
         fn marker_scan_matches_independent_literal_searches() {
-            for html in PATTERNS.iter().copied().chain(["", "<figure><figcaption>", "ARTICLEBODY", "article-body mt-6"]) {
+            let literals = GROUPS.iter().flat_map(|group| group.iter().copied());
+            for html in literals.chain(["", "<figure><figcaption>", "ARTICLEBODY", "article-body mt-6"]) {
                 let hits = Markers::scan(html);
                 let actual = [$(hits.$field,)+];
-                for (&marker, hit) in PATTERNS.iter().zip(actual) {
-                    assert_eq!(html.contains(marker), hit, "{marker:?} in {html:?}");
+                for (group, hit) in GROUPS.iter().zip(actual) {
+                    assert_eq!(group.iter().any(|s| html.contains(s)), hit, "{group:?} in {html:?}");
                 }
             }
         }
@@ -49,8 +56,7 @@ layout_markers! {
     figcaption: "figcaption",
     caption: "__caption",
     encoded_newlines: "&#xA;&#xA;",
-    react_complete: "$RC(\"B:",
-    react_retry: "$RR(\"B:",
+    react_stream: "$RC(\"B:" | "$RR(\"B:",
     video_object: "VideoObject",
     is_accessible_for_free: "isAccessibleForFree",
     page_1: "?page=1",
@@ -68,18 +74,12 @@ layout_markers! {
     fusion_global_content: "Fusion.globalContent=",
     article_wrap: "articleWrap",
     foot_intro: "footIntro",
-    non_paywall: "non-paywall",
-    guest_notice: "guestNotice",
-    news_box: "newsBox",
-    content_premium: "contentPremium",
-    trackable: "-trackable=",
-    data_nosnippet: "data-nosnippet",
+    public_lead: "non-paywall" | "guestNotice" | "newsBox" | "contentPremium"
+        | "-trackable=" | "data-nosnippet",
     login: "/login/",
     id_entry: "id=\"entry\"",
     noscript: "<noscript",
-    article_details_text: "article-details-text",
-    paragraph_indent: "paragraph-indent",
-    has_caption: "hasCaption",
+    preview_sections: "article-details-text" | "paragraph-indent" | "hasCaption",
     summary: "summary",
     paywall_preview: "-paywall-preview",
     paywalled_content: "paywalled-content",
@@ -88,39 +88,17 @@ layout_markers! {
     article_free: "articleFree",
     transcrip: "transcrip",
     aria_controls: "aria-controls",
-    resume_article: "resume_article",
-    article_heading: "article-heading",
-    gallery_image_text: "gallery-image__text",
-    article_abstract: "article-abstract",
-    article_descr: "article-descr",
-    post_lead: "post-lead",
-    post_detail_sapo: "post-detail-sapo",
-    article_sapo: "article__sapo",
-    camel_post_lead: "postLead",
-    listicle_intro: "listicle-intro",
-    picture_title: "picture-title",
-    double_quoted_lead: "class=\"lead\"",
-    single_quoted_lead: "class='lead'",
-    h2_itemprop: "<h2 itemprop=",
-    h2_camel_itemprop: "<h2 itemProp=",
+    editorial_context: "resume_article" | "article-heading" | "gallery-image__text"
+        | "article-abstract" | "article-descr" | "post-lead" | "post-detail-sapo"
+        | "article__sapo" | "postLead" | "listicle-intro" | "picture-title"
+        | "class=\"lead\"" | "class='lead'" | "<h2 itemprop=" | "<h2 itemProp=",
     shortdescription: "_shortdescription",
     figcaption_tag: "<figcaption",
-    fr_img_caption: "fr-img-caption",
-    image_caption: "ImageCaption",
-    p_caption: "pCaption",
-    caption_img: "caption-img",
-    article_img_caption_wrap: "article-img-caption-wrap",
-    artimgwrp: "artimgwrp",
-    art_video_caption: "art_video_caption",
-    article_image_caption: "article-image-caption",
-    img_detail_desk: "img-detail-desk",
-    post_main_image_caption: "_postMainImageCaption",
-    legenda: "__legenda",
-    head_img_info: "head_img-info",
-    carousel_slide: "carousel__slide",
-    c_bullets: "c-bullets",
-    keypoint_content: "keypoint-content",
-    summary_tag: "<summary",
+    image_caption: "fr-img-caption" | "ImageCaption",
+    editorial_photos: "pCaption" | "caption-img" | "article-img-caption-wrap" | "artimgwrp"
+        | "art_video_caption" | "article-image-caption" | "img-detail-desk"
+        | "_postMainImageCaption" | "__legenda" | "head_img-info" | "carousel__slide",
+    editorial_panels: "c-bullets" | "keypoint-content" | "<summary",
     ticker_list: "ticker__list",
     post_content: "post-content",
     visitor_txt: "visitor__txt",
@@ -129,7 +107,7 @@ layout_markers! {
     card_body: "Card-body",
     data_pasar_table: "data-pasar__table",
     paywall: "paywall",
-    data_ga_body: "data-ga-body",
+    story_focus: "data-ga-body" | "chartanalyse" | "kotegTitle" | "video-abstract" | "articleView",
     photostory_view: "photostory-view",
     article_data_table: "article-data-table",
     custom_excerpt: "custom-excerpt",
@@ -142,182 +120,98 @@ layout_markers! {
     paragraph_wrapper_end: "</p></div></div><div class=",
     login_signage: "login-signage",
     weather_widget: "weather-widget",
-    chartanalyse: "chartanalyse",
-    koteg_title: "kotegTitle",
     article_header_excerpt: "article-header__excerpt",
-    video_abstract: "video-abstract",
-    article_view: "articleView",
     breach_wall_wrapper: "BreachWallWrapper",
     ck_content: "ck-content",
     article_content: "article-content",
     markdown: "markdown",
     text_paragraph: "text-paragraph",
     sticky_post: "sticky-post",
-    inline_media: "inline-media",
-    data_embed_button: "data-embed-button",
-    text_module: "text-module",
+    editorial_insets: "inline-media" | "data-embed-button" | "text-module",
     data_glossary_root: "data-glossary-root",
     article_gallery: "article-gallery",
-    gallery_item_content: "gallery-item__content",
-    caption_img_detail: "caption-img-detail",
-    news_detail_caption: "news-detail-caption",
+    gallery_captions: "gallery-item__content" | "caption-img-detail"
+        | "news-detail-caption",
     metadata_container: "metadata__container",
     modal_body: "modal-body",
-    double_quoted_grid: "class=\"grid\"",
-    single_quoted_grid: "class='grid'",
+    guide_grid: "class=\"grid\"" | "class='grid'",
     elementor_widget_theme_post_content: "elementor-widget-theme-post-content",
     ul_dir: "<ul dir=",
     table: "<table",
-    chinese_author: "（作者為",
-    chinese_source: "（文章来源：",
-    korean_photo: "(사진=",
-    read_the_original_article: "Read the original article",
-    colon_link: ": <a ",
-    footnotes: ">Footnotes<",
-    zdroj: "Zdroj:",
-    original_report_at: "Original report at ",
-    greek_source: "Πηγή ",
-    tm_tts_content: "tm-tts-content",
-    sup_fuente: "<sup>Fuente: ",
-    em_with_inputs_from: "<em>With inputs from ",
-    p_source: "<p>SOURCE ",
-    bold_greek_source: "<strong>Πηγή:",
-    b_i: "<b><i>",
-    class_paragraph_b: r#"class="paragraph"><b>"#,
-    fuente_strong: "Fuente: <strong>",
-    japanese_source: "記事ソース：",
-    author_section: "author-section",
-    affiliate_links: "Affiliate-Links",
-    data_story_text: "data-story-text",
-    source_strong: "Source:</strong>",
-    media_photo_credit: "media-photo-credit",
-    mastercms_tpl_table: "MASTERCMS_TPL_TABLE",
-    news_post_content: "newsPost_content",
-    photo_cms_caption: "PhotoCMS_Caption",
-    hindi_input_alt: "इनुपट-",
-    hindi_input: "इनपुट-",
-    paragraph_dash: "<p>-",
-    p_class_loc: r#"<p class="loc">"#,
-    japanese_citation: "（出典：",
-    fonte_a: "Fonte <a ",
-    fonte: "Fonte: ",
-    bold_chinese_source: "<strong>来源：",
-    chinese_excerpt: "本文摘自",
-    news_p: " News]</p>",
-    assessoria_de_imprensa: "Assessoria de imprensa",
-    strong_fuentes: "<strong>Fuentes:",
+    article_details: "（作者為" | "（文章来源：" | "(사진=" | "Read the original article" | ": <a "
+        | ">Footnotes<" | "Zdroj:" | "Original report at " | "Πηγή " | "tm-tts-content"
+        | "<sup>Fuente: " | "<em>With inputs from " | "<p>SOURCE " | "<strong>Πηγή:"
+        | "<b><i>" | r#"class="paragraph"><b>"# | "Fuente: <strong>" | "記事ソース："
+        | "author-section" | "Affiliate-Links" | "data-story-text" | "Source:</strong>"
+        | "media-photo-credit" | "MASTERCMS_TPL_TABLE" | "newsPost_content"
+        | "PhotoCMS_Caption" | "इनुपट-" | "इनपुट-" | "<p>-" | r#"<p class="loc">"# | "（出典："
+        | "Fonte <a " | "Fonte: " | "<strong>来源：" | "本文摘自" | " News]</p>"
+        | "Assessoria de imprensa" | "<strong>Fuentes:" | "data-byline-prefix"
+        | "self-generated" | "Con información de " | "news-source-header" | "twitter-tweet"
+        | "Źródło:" | "Imagen principal de ",
     wp_block_table: "wp-block-table",
     source: "Source",
     ck_editor: "ck-editor",
     arabic_source: "المص",
-    data_byline_prefix: "data-byline-prefix",
     et_pb_post_content: "et_pb_post_content",
     et_pb_text_inner: "et_pb_text_inner",
     note_as_of: "Note: As of ",
     jumplink: "jumplink",
-    self_generated: "self-generated",
-    con_informaci_n_de: "Con información de ",
-    news_source_header: "news-source-header",
-    twitter_tweet: "twitter-tweet",
-    r_d_o: "Źródło:",
-    imagen_principal_de: "Imagen principal de ",
     p_sub_title: "pSubTitle",
     display_flex: "display:flex",
-    table_caption: "table-caption",
-    sheet_wrapper: "sheet-wrapper",
-    product_box_pros_cons: "product-box__pros-cons",
+    report_figures: "table-caption" | "sheet-wrapper" | "product-box__pros-cons"
+        | "stock_prices" | "asset-outlook-inline" | "oil-matrix__brand-col"
+        | "qsp-price-change-percent" | "data-s-ytd" | "-data-chart" | "data-caption="
+        | "td-paragraph-padding-" | "data-pane=",
     field_item: "field-item",
     rich_text: "rich-text",
     article_body_class: "article-body",
-    stock_prices: "stock_prices",
     hd_body_html: "hd-body-html",
-    asset_outlook_inline: "asset-outlook-inline",
-    oil_matrix_brand_col: "oil-matrix__brand-col",
-    qsp_price_change_percent: "qsp-price-change-percent",
-    data_s_ytd: "data-s-ytd",
     accordion_section_content: "accordion-section-content",
     detail_text: "detail-text",
     share_price_today: "share price today",
     financial_highlights: "Financial Highlights",
     label: "<label>",
     h1_strong: "<h1><strong>",
-    data_chart: "-data-chart",
-    data_caption: "data-caption=",
-    td_paragraph_padding: "td-paragraph-padding-",
     figure: "<figure",
-    text_attributes: "<text ",
-    text: "<text>",
+    svg_text: "<text " | "<text>",
     svg: "<svg",
     plot: "plot",
     legend: "legend",
-    data_pane: "data-pane=",
     article_summary: "article-summary",
-    postie_post: "postie-post",
-    cke_caption: "ckeCaption",
-    story_contents_font_paragraph: "story-contents__font-paragraph",
+    report_details: "postie-post" | "ckeCaption" | "story-contents__font-paragraph",
     bold_colon: ":</strong>",
     li: "<li>",
     p_strong: "<p><strong>",
-    news_description_content: "news-description-content",
-    article_standfirst: "article__standfirst",
-    free_layout_area: "free-layout-area",
-    portals_opener_content_page_content: "PortalsOpenerContentPage-content",
-    article_body_mt_6: "article-body mt-6",
-    content_builder: "content_builder",
-    news_columns: "news-columns",
-    research_rich_text: "research-rich-text",
-    li_p_section: "</li></p></section>",
-    diary: ">DIARY<",
-    xl65: "xl65",
-    ac_single_post_marquee_caption: "ac-single-post--marquee--caption",
-    content_highlight: "content_highlight",
-    aref_link: "aref-link",
-    dash_link: "&#8211; <a href=",
-    ag_climate_card: "ag-climate-card",
-    single_excerpt: "single-excerpt",
-    standard_custom: "standard-custom",
-    tdb_block_inner: "tdb-block-inner",
-    b_good_to_know_content: "b-good-to-know__content",
-    lf_gut_blog_post_cta_efference_lede: "lf-gut-blog-post-cta-efference__lede",
-    story_paragraph_figure: "storyParagraphFigure",
-    linha_fina: "linha-fina",
-    card_title: "__cardTitle",
-    teaser_text: "teaserText",
-    c_article_abstract: "c-article-abstract",
-    lead_art_figcaption: "__LeadArtFigcaption",
+    opening_blocks: "news-description-content" | "article__standfirst" | "free-layout-area"
+        | "PortalsOpenerContentPage-content" | "article-body mt-6" | "content_builder"
+        | "news-columns",
+    story_notes: "research-rich-text" | "</li></p></section>" | ">DIARY<" | "xl65"
+        | "ac-single-post--marquee--caption" | "content_highlight" | "aref-link"
+        | "&#8211; <a href=" | "ag-climate-card",
+    openers: "single-excerpt" | "standard-custom" | "tdb-block-inner"
+        | "b-good-to-know__content" | "lf-gut-blog-post-cta-efference__lede"
+        | "storyParagraphFigure" | "linha-fina" | "__cardTitle" | "teaserText"
+        | "c-article-abstract" | "__LeadArtFigcaption" | "b-lead-art" | "_bajadaNoticia"
+        | "ArticleRender_article__" | "tier-price" | "ql-editor",
     field_name_body: "field--name-body",
     field_type_text_with_summary: "field--type-text-with-summary",
-    b_lead_art: "b-lead-art",
-    bajada_noticia: "_bajadaNoticia",
-    article_render_article: "ArticleRender_article__",
-    tier_price: "tier-price",
     entry_content: "entry-content",
     blank_div: "<div> </div>",
     inner_link_tag: "inner-link-tag",
     h3: "<h3",
-    aside_div: "</aside><div>",
-    leading_relaxed: "leading-relaxed",
-    ql_editor: "ql-editor",
-    star: ">* ",
-    media_element_container: "media-element-container",
-    article_body_content: "article-body-content",
+    body_opener: "</aside><div>" | "leading-relaxed" | ">* ",
+    anchored_lines: "media-element-container" | "article-body-content"
+        | "article__figure-caption" | "original-v2" | "gr_texto_articulo" | "legenda-foto"
+        | "media-caption" | "pic_caption" | "InlineImage-imageEmbedCaption" | "封面图",
     founded_in: "Founded in:",
     managing_director: "Managing director:",
-    article_figure_caption: "article__figure-caption",
-    photo_layout: "photo-layout",
-    fig_caption: "__fig-caption",
+    photo_layout: "photo-layout" | "__fig-caption",
     google_anno_sc: "google-anno-sc",
-    original_v2: "original-v2",
-    gr_texto_articulo: "gr_texto_articulo",
-    legenda_foto: "legenda-foto",
-    media_caption: "media-caption",
-    pic_caption: "pic_caption",
     wp_element_caption: "wp-element-caption",
     lightbox_trigger: "lightbox-trigger",
     featured_video: "FeaturedVideo",
     featured_media: "FeaturedMedia",
-    inline_image_image_embed_caption: "InlineImage-imageEmbedCaption",
-    cover_image: "封面图",
     body_items_wrapper: "bodyItems-wrapper",
     link_colon: "</a>:",
     cellpadding_0: "cellpadding=\"0\"",

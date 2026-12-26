@@ -50,3 +50,21 @@ fn visible_editorial_summary() {
     .text
     .contains(LEAD));
 }
+
+#[test]
+fn detached_summary_needs_64_matching_characters_not_bytes() {
+    for (suffix, include) in [("市場".repeat(32), true), ("市場".repeat(31) + "金", false)] {
+        let page = format!(
+            r#"<meta property="og:description" content="Brief-{suffix}">
+            <div class="article-detail"><div><div class="story_shortdescription">Research: {suffix}</div></div>
+            <div class="editor"><p>{BODY}</p><p>{LEAD}</p></div></div>"#
+        );
+        let text = parse(&page, "en").text;
+        let story = format!("{BODY}\n\n{LEAD}");
+        if include {
+            assert_eq!(text, format!("Research: {suffix}\n\n{story}"));
+        } else {
+            assert_eq!(text, story);
+        }
+    }
+}

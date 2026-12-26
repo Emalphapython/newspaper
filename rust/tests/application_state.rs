@@ -20,6 +20,26 @@ fn recover_public_route_without_browser() {
 }
 
 #[test]
+fn next_state_requires_one_active_bounded_json_script() {
+    let extract = |page: &str| parse_with_url(page, URL, "en").text;
+    // A second active state is ambiguous even when its MIME type is wrong.
+    let extra = r#"<script id="__NEXT_DATA__">{}</script>"#;
+    assert!(extract(&format!("{PAGE}{extra}")).is_empty());
+    assert_eq!(
+        extract(&format!("{PAGE}<template>{extra}</template>")),
+        BODY
+    );
+    assert!(extract(&PAGE.replace("application/json", "text/plain")).is_empty());
+    let (_, script) = PAGE.split_once("<script ").unwrap();
+    let (_, payload) = script.split_once('>').unwrap();
+    let raw = payload.strip_suffix("</script>").unwrap();
+    let padding = " ".repeat(1024 * 1024 - raw.len());
+    let page = PAGE.replace("</script>", &format!("{padding}</script>"));
+    assert_eq!(extract(&page), BODY);
+    assert!(extract(&page.replace("</script>", " </script>")).is_empty());
+}
+
+#[test]
 fn preserve_visible_story() {
     let text =
         "The government corrected the figures this afternoon following a revision by the agency.";

@@ -74,8 +74,7 @@ pub(super) fn excluded_callout(n: ElementRef) -> bool {
 }
 
 fn visible(n: ElementRef) -> bool {
-    !std::iter::once(n)
-        .chain(n.descendent_elements())
+    !n.descendent_elements()
         .any(|e| e.value().name() == "aside" || blocked(e))
 }
 
@@ -371,8 +370,7 @@ fn figure(n: ElementRef, body: &mut String) {
     match first.value().name() {
         "figcaption" => {
             if let Some(table) = children.next().and_then(|c| {
-                std::iter::once(c)
-                    .chain(c.descendent_elements())
+                c.descendent_elements()
                     .find(|e| e.value().name() == "table")
             }) {
                 let rows: Vec<_> = table
@@ -580,11 +578,7 @@ pub(super) fn restore(doc: &Html, body: &mut String) {
 }
 
 fn safe_context(n: ElementRef) -> bool {
-    if !visible(n)
-        || std::iter::once(n)
-            .chain(n.descendent_elements())
-            .any(super::unrelated_detail)
-    {
+    if !visible(n) || n.descendent_elements().any(super::unrelated_detail) {
         return false;
     }
     n.ancestors().filter_map(ElementRef::wrap).all(|a| {
@@ -714,7 +708,7 @@ fn context(n: ElementRef, body: &mut String) {
         let Some((company, _)) = title.split_once(" Share Price") else {
             return;
         };
-        if company.len() < 6 || !body.starts_with(company) || !visible(n) {
+        if company.len() < 6 || !body.starts_with(company) {
             return;
         }
         // Use only the closest heading container with quote data.
