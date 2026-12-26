@@ -1625,21 +1625,37 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             }
             // A continuous article wrapper incorporates its own permalink.
             // "share" in a stock price slug is not a separate sharing control.
-            if token.starts_with("article_scroll_post_http")
+            if token.starts_with("article_scroll_post_")
                 && token.contains("-share-")
                 && !NOISE.is_match(&token.replace("-share-", "-stock-"))
                 && e.value().name() == "div"
-                && named(e, "container")
                 && e.ancestors()
                     .take(6)
                     .filter_map(ElementRef::wrap)
                     .any(|a| a.value().name() == "main")
-                && e.descendants()
-                    .take(512)
-                    .filter_map(ElementRef::wrap)
-                    .any(|a| a.value().name() == "article")
             {
-                return false;
+                let outer = token.starts_with("article_scroll_post_http")
+                    && named(e, "container")
+                    && e.descendants()
+                        .take(512)
+                        .filter_map(ElementRef::wrap)
+                        .any(|a| a.value().name() == "article");
+                // Inner wrappers flatten the relative path into a class.
+                // Require exact agreement before ignoring this one token.
+                let inner = e.attr("data-page-url").is_some_and(|path| {
+                    path.starts_with('/')
+                        && !path.starts_with("//")
+                        && token["article_scroll_post_".len()..]
+                            .bytes()
+                            .eq(path.bytes().filter(|&b| b != b'/'))
+                }) && e
+                    .ancestors()
+                    .take(6)
+                    .filter_map(ElementRef::wrap)
+                    .any(|a| a.value().name() == "article");
+                if outer || inner {
+                    return false;
+                }
             }
             // Post themes put sharing options on the post itself. Require
             // both the post marker and a direct entry wrapper.
