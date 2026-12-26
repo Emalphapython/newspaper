@@ -30,6 +30,21 @@ fn report_inside_browser_warning_page() {
     );
 }
 #[test]
+fn market_list_between_selected_paragraphs_survives_a_separate_table() {
+    let page = format!(
+        r#"<div class="elementor-widget-theme-post-content"><div class="elementor-widget-container">
+        <div><p>{A}</p></div>
+        <div><ul dir="ltr"><li>Tokyo grew 1%</li><li>London fell 3%</li></ul></div>
+        <div><p>{B}</p></div></div></div>
+        <table><tr><td>Rates</td><td>Growth</td></tr></table>"#
+    );
+    assert_eq!(
+        parse(&page, "en").text,
+        format!("{A}\n\nTokyo grew 1%\n\nLondon fell 3%\n\n{B}")
+    );
+}
+
+#[test]
 fn nested_summary_and_table() {
     let page=format!("<article><div class='elementor-widget-theme-post-content'><div class='elementor-widget-container'><div><p>{A}</p></div><div><h2>Key points</h2></div><div><div><ul><li><div><div><p>The market rose by 3.2% in the first quarter of the year.</p></div></div></li><li><div><div><p>More than 500 properties were sold in the city centre this year.</p></div></div></li></ul></div></div><div><h2>More data</h2></div><div><p>{B}</p></div><div><div><table><thead><tr><td>Market</td><td>Gain</td></tr></thead><tbody><tr><td>Tokyo</td><td>2.5%</td></tr></tbody></table></div></div><div><p>{A}</p></div></div></div></article>");
     let text = parse(&page, "en").text;

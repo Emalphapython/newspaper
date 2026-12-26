@@ -293,10 +293,7 @@ pub(crate) fn route_post(doc: &Html, url: &str) -> Option<(String, String)> {
         || std::iter::once(*mount)
             .chain(mount.ancestors())
             .filter_map(ElementRef::wrap)
-            .any(|e| {
-                e.value().name() == "template"
-                    || super::hidden(e, true, &Default::default(), false, false)
-            })
+            .any(|e| super::hidden(e, true, &Default::default(), false, false))
     {
         return None;
     }
@@ -569,7 +566,7 @@ pub(crate) fn component_body(doc: &Html, url: &str, title: &str) -> Option<Strin
         || std::iter::once(e)
             .chain(e.ancestors().filter_map(ElementRef::wrap))
             .any(|n| {
-                matches!(n.value().name(), "nav" | "aside" | "footer")
+                matches!(n.value().name(), "aside" | "footer")
                     || super::hidden(n, true, &Default::default(), false, false)
             })
     {
@@ -815,6 +812,23 @@ pub(crate) fn free_continuation(doc: &Html, html: &str, url: &str, lead: &str) -
     (body.len() >= intro_count + 2).then(|| body.join("\n\n"))
 }
 
+// All Next.js routes require one unambiguous inline state. Check uniqueness
+// before trusting the MIME type, even if only one candidate is valid JSON.
+pub(super) fn next_data(root: ElementRef) -> Option<serde_json::Value> {
+    let mut scripts = root
+        .descendent_elements()
+        .filter(|e| active_script(*e) && e.attr("id") == Some("__NEXT_DATA__"));
+    let script = scripts.next()?;
+    let raw = script.text().next()?;
+    if scripts.next().is_some()
+        || script.attr("type") != Some("application/json")
+        || raw.len() > 1024 * 1024
+    {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
 // Pages Router can defer the post body until hydration. Never search
 // related posts or accept a stale fallback page for a different route.
 pub(crate) fn next_post(doc: &Html, url: &str, language: &str) -> Option<String> {
@@ -836,19 +850,7 @@ pub(crate) fn next_post(doc: &Html, url: &str, language: &str) -> Option<String>
     {
         return None;
     }
-    let mut scripts = root
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .filter(|e| active_script(*e) && e.attr("id") == Some("__NEXT_DATA__"));
-    let script = scripts.next()?;
-    let raw = script.text().next()?;
-    if script.attr("type") != Some("application/json")
-        || scripts.next().is_some()
-        || raw.len() > 1024 * 1024
-    {
-        return None;
-    }
-    let data: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let data = next_data(root)?;
     let props = &data["props"]["pageProps"];
     let post = &props["post"];
     let title = super::open_graph(root, "og:title")?;
@@ -955,18 +957,7 @@ pub(super) fn article_over_event(
     {
         return None;
     }
-    let mut scripts = root
-        .descendent_elements()
-        .filter(|e| active_script(*e) && e.attr("id") == Some("__NEXT_DATA__"));
-    let script = scripts.next()?;
-    let raw = script.text().next()?;
-    if scripts.next().is_some()
-        || script.attr("type") != Some("application/json")
-        || raw.len() > 1024 * 1024
-    {
-        return None;
-    }
-    let data: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let data = next_data(root)?;
     let props = &data["props"]["pageProps"];
     let story = &props["article"];
     let title = story["title"].as_str()?.trim();

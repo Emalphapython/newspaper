@@ -1147,7 +1147,7 @@ fn story_column(e: ElementRef, token: &str) -> bool {
     if region == "article" && !elements().any(|h| h.value().name() == "h1") {
         return false;
     }
-    let Some(body) = std::iter::once(e).chain(elements()).find(|v| {
+    let Some(body) = elements().find(|v| {
         if region == "article" {
             v.value().name() == "article"
         } else {
@@ -1323,6 +1323,8 @@ fn shared_story_column(e: ElementRef) -> bool {
         })
 }
 
+// The caller passes a value from id_or_class(e), so each token already
+// belongs to this element. Only class-specific rules need to check its source.
 fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
     if value.contains("author__bio-wrapper")
         && named(e, "author__bio-wrapper")
@@ -1337,14 +1339,12 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             .and_then(ElementRef::wrap)
             .is_some_and(|p| p.value().name() == "body")
         && e.prev_siblings().filter_map(ElementRef::wrap).any(|prev| {
-            std::iter::once(prev)
-                .chain(prev.descendants().filter_map(ElementRef::wrap))
-                .any(|m| {
-                    m.value().name() == "main"
-                        && m.descendants()
-                            .filter_map(ElementRef::wrap)
-                            .any(|v| v.value().name() == "article")
-                })
+            prev.descendent_elements().any(|m| {
+                m.value().name() == "main"
+                    && m.descendants()
+                        .filter_map(ElementRef::wrap)
+                        .any(|v| v.value().name() == "article")
+            })
         })
     {
         return true;
@@ -1406,7 +1406,10 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
     }
     NOISE.is_match(value)
         && value.split_ascii_whitespace().any(|token| {
-            if !NOISE.is_match(token) || layout_variable(token) || commentary_taxonomy(e, token) {
+            if (token.len() != value.len() && !NOISE.is_match(token))
+                || layout_variable(token)
+                || commentary_taxonomy(e, token)
+            {
                 return false;
             }
             if editorial_columns(e, token)
@@ -1426,7 +1429,6 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                 && named(e, "type-post")
                 && named(e, "status-publish")
                 && named(e, "hentry")
-                && named(e, token)
             {
                 return false;
             }
@@ -1671,9 +1673,6 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             {
                 return false;
             }
-            let name = LAYOUT_SUFFIX
-                .find(token)
-                .map_or(token, |m| &token[..m.start()]);
             // Utility classes may reference widget dimensions in a CSS variable.
             if token.starts_with('[') && token.ends_with(']') && token.contains("var(--") {
                 return false;
@@ -1875,7 +1874,7 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                 }
                 // A breadcrumb nav and the article can share a page wrapper.
                 // Keep filtering the actual nav, and require a separate editor.
-                if token == "navigation" && named(e, token) {
+                if token == "navigation" {
                     return !contains_tag("h1")
                         || !e.child_elements().any(|c| c.value().name() == "nav")
                         || !e.child_elements().any(|c| {
@@ -1966,7 +1965,11 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             if let Some(prefix) = token.strip_suffix("--inline-ads") {
                 return NOISE.is_match(prefix) || !contains_tag("h1");
             }
-            NOISE.is_match(name)
+            // This token already matched NOISE. Only a stripped prefix
+            // needs a fresh check (e.g. promo-with-ads vs. story-with-ads).
+            LAYOUT_SUFFIX
+                .find(token)
+                .is_none_or(|m| NOISE.is_match(&token[..m.start()]))
         })
 }
 
@@ -2545,6 +2548,29 @@ fn visibility_attrs(e: ElementRef<'_>) -> VisibilityAttrs<'_> {
 }
 
 #[test]
+fn non_story_elements_stay_hidden_during_recovery() {
+    let segments = HashSet::new();
+    for tag in [
+        "nav", "script", "style", "noscript", "iframe", "template", "button", "select", "textarea",
+        "datalist", "dialog", "p",
+    ] {
+        let doc = Html::parse_document(&format!("<body><{tag}></{tag}></body>"));
+        let node = doc
+            .root_element()
+            .descendent_elements()
+            .find(|n| n.value().name() == tag)
+            .unwrap();
+        for retry in [false, true] {
+            assert_eq!(
+                hidden(node, true, &segments, retry, false),
+                tag != "p",
+                "{tag}"
+            );
+        }
+    }
+}
+
+#[test]
 fn visibility_scan_matches_individual_attribute_lookups() {
     let doc = Html::parse_document(
         r#"<section HIDDEN="false" inert role="dialog" id="paywall" class="panel"
@@ -2680,7 +2706,7 @@ fn restricted_newsletter_section(e: ElementRef, attrs: &VisibilityAttrs) -> bool
                 || c.contains("locked")
                 || c.contains("paywall")
         }))
-        && (unrelated_detail(e) || access_marker(e))
+        && unrelated_detail(e)
         && e.ancestors()
             .filter_map(ElementRef::wrap)
             .any(|a| named(a, "paid-content") && free_newsletter_body(a))
@@ -2694,6 +2720,24 @@ fn hidden_except_svg(
     branding: bool,
 ) -> bool {
     let tag = e.value().name();
+    // These elements cannot be article prose, even inside a story or on
+    // retry. Recovery helpers also rely on this check for ancestors.
+    if matches!(
+        tag,
+        "nav"
+            | "script"
+            | "style"
+            | "noscript"
+            | "iframe"
+            | "template"
+            | "button"
+            | "select"
+            | "textarea"
+            | "datalist"
+            | "dialog"
+    ) {
+        return true;
+    }
     let attrs = visibility_attrs(e);
     // A page-level subscription flag can surround the public lead, too.
     // Filter individual paid blocks and ad slots before scoring.
@@ -2785,20 +2829,7 @@ fn hidden_except_svg(
     {
         return true;
     }
-    matches!(
-        tag,
-        "nav"
-            | "script"
-            | "style"
-            | "noscript"
-            | "iframe"
-            | "template"
-            | "button"
-            | "select"
-            | "textarea"
-            | "datalist"
-            | "dialog"
-    ) || (tag == "label" && e.attr("for").is_some()
+    (tag == "label" && e.attr("for").is_some()
         && !(has_itemprop(e, "name") && e.parent().and_then(ElementRef::wrap)
             .is_some_and(|q| q.attr("itemtype") == Some("https://schema.org/Question"))))
         || (tag == "div"
@@ -4562,14 +4593,12 @@ fn inline_fact_cards(p: ElementRef) -> Option<String> {
     for row in grid.child_elements() {
         if !named(row, &card)
             || row.child_elements().nth(1).is_none()
-            || std::iter::once(row)
-                .chain(row.descendants().filter_map(ElementRef::wrap))
-                .any(|e| {
-                    !matches!(e.value().name(), "span" | "div")
-                        || hidden_control(e)
-                        || hidden(e, true, &empty, false, false)
-                        || access_marker(e)
-                })
+            || row.descendent_elements().any(|e| {
+                !matches!(e.value().name(), "span" | "div")
+                    || hidden_control(e)
+                    || hidden(e, true, &empty, false, false)
+                    || access_marker(e)
+            })
         {
             return None;
         }
@@ -4738,11 +4767,9 @@ fn editorial_insets(doc: &Html, text: &mut String) {
                 .ancestors()
                 .filter_map(ElementRef::wrap)
                 .any(unsafe_node)
-            || std::iter::once(panel)
-                .chain(panel.descendants().filter_map(ElementRef::wrap))
-                .any(|v| {
-                    unsafe_node(v) || matches!(v.value().name(), "script" | "a" | "nav" | "form")
-                })
+            || panel
+                .descendent_elements()
+                .any(|v| unsafe_node(v) || matches!(v.value().name(), "a" | "form"))
         {
             continue;
         }
@@ -4924,7 +4951,7 @@ fn closing_data_table(table: ElementRef) -> Option<String> {
     let empty = HashSet::new();
     if [table, note]
         .into_iter()
-        .flat_map(|e| std::iter::once(e).chain(e.descendants().filter_map(ElementRef::wrap)))
+        .flat_map(|e| e.descendent_elements())
         .any(|e| {
             e.value().name() == "a" || hidden(e, true, &empty, false, false) || access_marker(e)
         })
@@ -6443,7 +6470,7 @@ fn select_body(
     let mut content = passages
         .iter()
         .enumerate()
-        .filter(|(_, p)| belongs(p) && p.score > 0);
+        .filter(|(_, p)| p.score > 0 && belongs(p));
     let Some((first, first_passage)) = content.next() else {
         return String::new();
     };
@@ -6481,9 +6508,9 @@ fn select_body(
                         .any(|a| a.value().classes().any(|name| ad_layout(a, name)))
             });
         let mut prose = passages[first..=last].iter().filter(|p| {
-            belongs(p)
-                && p.score > 0
+            p.score > 0
                 && p.unlinked
+                && belongs(p)
                 && (p.article.is_some() || p.body.is_some() || editor(p).is_some())
                 && (layout_story
                     && p.text.chars().nth(64).is_some()
@@ -7149,7 +7176,8 @@ fn select_body(
             || excerpt == Some((i, true)) {
             return None;
         }
-        if i > first && i < last && p.score > 0 && story_article.is_some()
+        let between = i > first && i < last;
+        if between && p.score > 0 && story_article.is_some()
             && p.article == story_article && p.groups.get(3) == Some(&id)
         {
             if let Some((summary, label)) = element(p.id).and_then(comparison_column) {
@@ -7171,22 +7199,19 @@ fn select_body(
                 return Some((format!("{}\n\n{refs}", p.text), p.prose_group));
             }
         }
-        let calendar = i > last && calendar_end.is_some_and(|end| i <= end);
-        let photo_note = i >= first && i <= last + 1 && p.unlinked && p.groups.first() == Some(&id)
-            && element(p.id).is_some_and(|e| named(e, "pictext")
-                && e.prev_siblings().find_map(ElementRef::wrap)
-                    .is_some_and(|v| v.child_elements().any(|c| c.value().name() == "img")));
         let table_tail =
             i > last && p.unlinked && closing_table.is_some() && table(&p) == closing_table;
+        // first and last are the outermost scoring passages in the winning
+        // group. Outside them only a closing table can qualify by membership.
+        let selected = i == first || i == last || (between || table_tail) && belongs(&p);
+        let same_story = p.article == story_article && p.body == body;
+        let gap = between && same_story && !selected;
         // Wrappers inside list items can push the story beyond scoring depth.
         // Limit recovery to unlinked prose between confirmed story paragraphs.
-        let list_prose = i > first
-            && i < last
+        let list_prose = gap
             && p.unlinked
             && p.score > 0
             && p.sentence
-            && p.article == story_article
-            && p.body == body
             && ((p.article.is_some()
                 && p.groups.get(3) == Some(&id)
                 && p.text.chars().nth(39).is_some()
@@ -7202,15 +7227,11 @@ fn select_body(
         // Layout divs may push article details beyond the scoring window.
         // Recover only paragraphs between body passages with no intervening
         // sidebar, card or nested article.
-        let nested_detail = i > first
-            && i < last
+        let nested_detail = gap
             && p.unlinked
             && p.paragraph
-            && p.article == story_article
             && story_article.is_some()
-            && p.body == body
             && p.groups.len() == 4
-            && !belongs(&p)
             && element(p.id).is_some_and(|e| {
                 if e.value().name() != "p" {
                     return false;
@@ -7291,15 +7312,11 @@ fn select_body(
                     && (named(e, "wp-block-quote") || p.text.starts_with(['„', '“', '«'])
                         && p.text.ends_with(['”', '“', '»']))
             });
-        let nested_quote = i > first && i < last && p.paragraph
-            && story_article.is_some() && p.article == story_article && p.body == body
+        let nested_quote = gap && p.paragraph && story_article.is_some()
             && p.groups.first() != Some(&id)
             && element(p.id).is_some_and(|e| editorial_quote(e, id));
-        let quote = i > first
-            && i < last
+        let quote = gap
             && p.score > 0
-            && p.article == story_article
-            && p.body == body
             && p.text.starts_with('“')
             && p.text.contains('”')
             && p.sentence
@@ -7310,8 +7327,7 @@ fn select_body(
             && last_sentence
             && p.unlinked
             && p.score > 0
-            && p.article == story_article
-            && p.body == body
+            && same_story
             && (p.text.ends_with("...") || p.text.ends_with('…'))
             && p.text.chars().nth(39).is_some()
             && p.text.contains(['。', '!', '！', '?', '？', '.'])
@@ -7352,11 +7368,8 @@ fn select_body(
                     && p.text.starts_with(char::is_lowercase));
         // A row group pushes dated price rows one level beyond the
         // scoring depth. Keep them only between selected story passages.
-        let dated_row = i > first
-            && i < last
+        let dated_row = gap
             && p.unlinked
-            && p.article == story_article
-            && p.body == body
             && p.text.contains(['₹', '$', '£', '€', '¥'])
             && p.groups.get(4) == Some(&id)
             && element(p.id).is_some_and(|e| {
@@ -7371,12 +7384,9 @@ fn select_body(
                 .and_then(element)
                 .is_some_and(|e| e.attr("role") == Some("table"));
         // A bare text run terminated by <br> belongs to the winning element itself.
-        let embedded_fact = i > first
-            && i < last
+        let embedded_fact = gap
             && p.unlinked
             && p.score > 0
-            && p.article == story_article
-            && p.body == body
             && (p.id == id && p.sentence
                 || p.groups.get(4) == Some(&id)
                     && p.text.chars().nth(59).is_some()
@@ -7396,7 +7406,7 @@ fn select_body(
                 .is_some_and(|e| e.value().name() == "p" && e.attr("class") == tail_class)
             && (2..=5).contains(&p.text.chars().count())
             && p.text.chars().all(|c| matches!(c, '一'..='鿿'));
-        let status = i > first && i < last && story_article.is_some()
+        let status = between && !selected && story_article.is_some()
             && p.article == story_article && element(p.id).is_some_and(|e| embedded_status(e, id));
         let adjacent_photo = i + 1 == first && p.unlinked && p.article == story_article
             && element(p.id).is_some_and(|e| adjacent_caption(e, &p.text, id));
@@ -7404,7 +7414,7 @@ fn select_body(
             && p.article == story_article && element(p.id).is_some_and(|e| header_photo(e, &p.text));
         // Schema.org answers often sit below the scoring depth. Restrict
         // recovery to FAQs directly inside the selected story.
-        let faq_answer = p.paragraph && p.score > 0 && p.unlinked
+        let faq_answer = !selected && p.paragraph && p.score > 0 && p.unlinked
             && p.groups.get(1).copied().and_then(element)
                 .filter(|a| has_itemprop(*a, "acceptedAnswer"))
                 .is_some_and(|a| a.ancestors().filter_map(ElementRef::wrap).nth(1)
@@ -7412,8 +7422,7 @@ fn select_body(
                         && f.parent().is_some_and(|n| n.id() == id)));
         // Imported event tables can precede the winning wrapper. Numbered
         // MediaWiki subsections can also nest beyond its scoring depth.
-        let results = story_article.is_some() && p.article == story_article
-            && p.body == body
+        let results = !selected && same_story && story_article.is_some()
             && (i < first && p.unlinked && event_summary == Some(p.id) && p.text.chars().nth(79).is_some()
             || i < first && p.unlinked && p.groups.iter().take(2).copied().filter_map(element).any(|t| {
                 t.value().name() == "table" && named(t, "vevent")
@@ -7428,9 +7437,8 @@ fn select_body(
             }));
         // WordPress FAQ and labelled fact blocks can nest beyond the
         // scoring depth. Keep only unlinked text within the winning column.
-        let inset = i > first && i < last && p.unlinked && p.score > 0
-            && p.article == story_article && story_article.is_some()
-            && p.body == body && p.groups.len() == 4 && !belongs(&p)
+        let inset = gap && p.unlinked && p.score > 0
+            && story_article.is_some() && p.groups.len() == 4
             && element(p.id).is_some_and(|e| {
                 let label = e.value().name() == "p" && named(e, "wp-block-paragraph")
                     && e.child_elements().next().is_some_and(|c| c.value().name() == "strong"
@@ -7444,7 +7452,7 @@ fn select_body(
         // A heavily linked lede may have no score. Require multiple sources,
         // intervening prose and the same paragraph style as the story.
         let linked_lead = i + 1 == first && !p.unlinked && p.paragraph
-            && p.article.is_some() && p.article == story_article && p.body == body
+            && p.article.is_some() && same_story
             && p.text.ends_with('.') && p.text.split_whitespace().nth(19).is_some()
             && element(p.id).is_some_and(|e| {
                 e.value().name() == "p" && e.attr("class").is_some()
@@ -7454,7 +7462,7 @@ fn select_body(
                     && next_element(e).is_some_and(|n| n.id() == first_id
                         && n.value().name() == "p" && n.attr("class") == e.attr("class"))
             });
-        let in_body = linked_lead || inset || faq_answer || status || lead_photo || embedded_fact
+        let in_body = selected || linked_lead || inset || faq_answer || status || lead_photo || embedded_fact
             || results
             || compact_tail
             || quote
@@ -7464,8 +7472,12 @@ fn select_body(
             || nested_detail
             || application
             || list_prose
-            || opening_blocks.is_some_and(|start| (start..first).contains(&i))
-            || belongs(&p) && (p.score > 0 || i > first && i < last || table_tail);
+            || opening_blocks.is_some_and(|start| (start..first).contains(&i));
+        let calendar = i > last && calendar_end.is_some_and(|end| i <= end);
+        let photo_note = !in_body && i >= first && i <= last + 1 && p.unlinked && p.groups.first() == Some(&id)
+            && element(p.id).is_some_and(|e| named(e, "pictext")
+                && e.prev_siblings().find_map(ElementRef::wrap)
+                    .is_some_and(|v| v.child_elements().any(|c| c.value().name() == "img")));
         // A standalone bold deck can share the story column style without ending in punctuation.
         let bold_deck = i + 1 == first
             && p.paragraph
@@ -7591,7 +7603,7 @@ fn select_body(
                                 .any(|a| matches!(a.value().name(), "figure" | "section"))
                     })
         });
-        let paired_fact = p.score > 0
+        let paired_fact = !in_body && p.score > 0
             && p.article.is_none()
             && p.body.is_none()
             && (paired.is_some_and(|id| p.groups.contains(&id))
@@ -7658,10 +7670,9 @@ fn select_body(
             });
         // Adding siblings to the scoring region would move the introduction
         // boundary and discard earlier paragraphs containing inline links.
-        let sibling_fact = p.unlinked
+        let sibling_fact = !in_body && p.unlinked
             && p.paragraph
-            && p.article == story_article
-            && p.body == body
+            && same_story
             && prose_parent.is_some_and(|parent| {
                 p.groups.get(1) == Some(&parent.id())
                     && p.groups.first().copied().and_then(element)
@@ -7671,7 +7682,7 @@ fn select_body(
         (in_body
             || (i < first || i > last) && p.unlinked && p.score > 0
                 && editor_body.is_some_and(|group| p.groups.get(1) == Some(&group))
-                && p.article == story_article && p.body == body
+                && same_story
                 && element(p.id).is_some_and(|e| named(e, "md-block-paragraph"))
             || list_intro && (first - 2..first).contains(&i)
             || price_unit.is_some() && i == last + 1
@@ -7681,7 +7692,7 @@ fn select_body(
             || nested_opening.is_some_and(|group| p.groups.first()==Some(&group))
                 && p.paragraph && p.unlinked && p.text.chars().nth(29).is_some()
             || first == last && i == last + 1 && p.unlinked && p.paragraph
-                && p.score > 0 && p.article == story_article && p.body == body
+                && p.score > 0 && same_story
                 && element(id).zip(p.groups.first().copied().and_then(element))
                     .is_some_and(|(a,b)| paired_preview(a,b))
             || free_blocks.is_some_and(|(region, text)| {
@@ -7713,13 +7724,13 @@ fn select_body(
                                 article.ancestors().any(|n| n.id() == region.id())))))
             || opening_quote || nested_quote
             || sibling_start.is_some_and(|start| (start..first).contains(&i))
-            || i > first && i < last && p.unlinked && p.paragraph && p.score > 0
+            || between && p.unlinked && p.paragraph && p.score > 0
                 && p.groups.get(2).copied().and_then(element).is_some_and(|e|
                     e.attr("type") == Some("infobox") && e.parent().is_some_and(|n| n.id() == id))
             || described_lead == Some(i)
             || explanation
             // Embedded economic releases can be several levels deeper than their headings.
-            || story_article.is_some() && p.article == story_article && p.body == body
+            || story_article.is_some() && same_story
                 && element(p.id).is_some_and(|e| matches!(e.value().name(), "p" | "h3")
                     && e.ancestors().take(4).filter_map(ElementRef::wrap)
                         .any(|module| module.attr("data-module") == Some("event")
@@ -8191,8 +8202,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     if article.text.eq_ignore_ascii_case("what to read next") {
         article.text.clear();
     }
-    let may_stream =
-        article.text.chars().nth(700).is_none() && (markers.react_complete || markers.react_retry);
+    let may_stream = article.text.chars().nth(700).is_none() && markers.react_stream;
     let locked = (article.text.is_empty() || may_stream) && *recovery_blocked;
     if article.text.is_empty() && !locked && markers.video_object && !*embedded_blocked {
         if let Some(text) = video_synopsis::extract(&doc, url) {
@@ -8234,9 +8244,8 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     }
     // A headline feed may render before the selected story. Replace only
     // short lines with no matching opening, never a visible prose article.
-    let has_news_details = markers.n_details;
     if !article.text.is_empty()
-        && has_news_details
+        && markers.n_details
         && article
             .text
             .lines()
@@ -8416,12 +8425,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         }
     }
     if article.text.len() < 3000
-        && (markers.non_paywall
-            || markers.guest_notice
-            || markers.news_box
-            || markers.content_premium
-            || markers.trackable
-            || markers.data_nosnippet
+        && (markers.public_lead
             || (markers.login && markers.id_entry)
             || (article.text.is_empty() && markers.noscript))
     {
@@ -8429,10 +8433,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = lead;
         }
     }
-    if !locked
-        && !article.text.is_empty()
-        && (markers.article_details_text || markers.paragraph_indent || markers.has_caption)
-    {
+    if !locked && !article.text.is_empty() && markers.preview_sections {
         if let Some(body) = public_previews::restore_sections(&doc, &article.text) {
             article.text = body;
         }
@@ -8498,23 +8499,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             }
         }
     }
-    if !article.text.is_empty()
-        && (markers.resume_article
-            || markers.article_heading
-            || markers.gallery_image_text
-            || markers.article_abstract
-            || markers.article_descr
-            || markers.post_lead
-            || markers.post_detail_sapo
-            || markers.article_sapo
-            || markers.camel_post_lead
-            || markers.listicle_intro
-            || markers.picture_title
-            || markers.double_quoted_lead
-            || markers.single_quoted_lead
-            || markers.h2_itemprop
-            || markers.h2_camel_itemprop)
-    {
+    if !article.text.is_empty() && markers.editorial_context {
         retain_editorial_context(&doc, &mut article);
     }
     if !article.text.is_empty() && article.text.len() < 3000 && markers.shortdescription {
@@ -8522,49 +8507,26 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text.insert_str(0, &format!("{lead}\n\n"));
         }
     }
-    if article.text.len() >= 45
-        && (markers.figcaption_tag || markers.fr_img_caption || markers.image_caption)
-    {
+    if article.text.len() >= 45 && (markers.figcaption_tag || markers.image_caption) {
         anchored_photos(&doc, &mut article.text);
     }
-    if !article.text.is_empty()
-        && (markers.p_caption
-            || markers.caption_img
-            || markers.article_img_caption_wrap
-            || markers.artimgwrp
-            || markers.art_video_caption
-            || markers.article_image_caption
-            || markers.img_detail_desk
-            || markers.post_main_image_caption
-            || markers.legenda
-            || markers.head_img_info
-            || markers.carousel_slide)
-    {
+    if !article.text.is_empty() && markers.editorial_photos {
         editorial_photos(&doc, &mut article.text);
     }
-    if !article.text.is_empty()
-        && (markers.c_bullets || markers.keypoint_content || markers.summary_tag)
-    {
+    if !article.text.is_empty() && markers.editorial_panels {
         editorial_panels::restore(&doc, &mut article.text);
     }
-    if has_news_details
-        || (markers.ticker_list && markers.post_content)
-        || (markers.visitor_txt && markers.article_body_text)
-        || (markers.article_chapo && markers.card_body)
-        || (markers.data_pasar_table && markers.paywall)
-        || markers.data_ga_body
+    if markers.n_details
+        || story_focus::has_widget(&markers)
+        || markers.story_focus
         || markers.photostory_view
         || (markers.article_data_table && markers.custom_excerpt)
         || (markers.c_collapse_content && markers.c_expandable && markers.o_lt_show_main)
         || (markers.post_excerpt && markers.register_login)
         || (markers.header_style_display_contents && markers.paragraph_wrapper_end)
         || markers.login_signage
-        || (article.text.contains('℃') && markers.weather_widget)
-        || markers.chartanalyse
-        || markers.koteg_title
+        || (markers.weather_widget && article.text.contains('℃'))
         || markers.article_header_excerpt
-        || markers.video_abstract
-        || markers.article_view
         || markers.breach_wall_wrapper
         || (article.text.starts_with("https://") && markers.ck_content)
         || (article.text.starts_with("Get notified") && markers.article_content)
@@ -8576,7 +8538,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             && markers.markdown)
         || markers.text_paragraph
     {
-        if let Some(body) = story_focus::recover(&doc, html, &article) {
+        if let Some(body) = story_focus::recover(&doc, html, &article, &markers) {
             article.text = body;
         }
     }
@@ -8585,9 +8547,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = body;
         }
     }
-    if !article.text.is_empty()
-        && (markers.inline_media || markers.data_embed_button || markers.text_module)
-    {
+    if !article.text.is_empty() && markers.editorial_insets {
         editorial_insets(&doc, &mut article.text);
     }
     if !article.text.is_empty() && markers.data_glossary_root && !*embedded_blocked {
@@ -8596,9 +8556,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         }
     }
     if (article.text.is_empty() || article.text.len() < 3000 && markers.article_gallery)
-        && (markers.gallery_item_content
-            || markers.caption_img_detail
-            || markers.news_detail_caption)
+        && markers.gallery_captions
         && !*recovery_blocked
         && !*embedded_blocked
     {
@@ -8609,7 +8567,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     if !article.text.is_empty() && article.text.len() < 1800 {
         let recovered = if markers.metadata_container && markers.modal_body {
             collections_report::release(&doc, &article.title, &article.text)
-        } else if markers.double_quoted_grid || markers.single_quoted_grid {
+        } else if markers.guide_grid {
             collections_report::guide(&doc, &article.title, &article.text)
         } else {
             None
@@ -8625,55 +8583,11 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         && (article.text.starts_with("By ") && markers.figcaption
             || article.text.contains("Registration number:")
             || article.text.contains("Bid Description:")
-            || markers.chinese_author
-            || markers.chinese_source
-            || markers.korean_photo
-            || markers.read_the_original_article
-            || markers.colon_link
-            || markers.footnotes
-            || markers.zdroj
-            || markers.original_report_at
-            || markers.greek_source
-            || markers.tm_tts_content
-            || markers.sup_fuente
-            || markers.em_with_inputs_from
-            || markers.p_source
-            || markers.bold_greek_source
-            || markers.b_i
-            || markers.class_paragraph_b
-            || markers.fuente_strong
-            || markers.japanese_source
-            || markers.author_section
-            || markers.affiliate_links
-            || markers.data_story_text
-            || markers.source_strong
-            || markers.media_photo_credit
-            || markers.mastercms_tpl_table
-            || markers.news_post_content
-            || markers.photo_cms_caption
-            || markers.hindi_input_alt
-            || markers.hindi_input
-            || markers.paragraph_dash
-            || markers.p_class_loc
-            || markers.japanese_citation
-            || markers.fonte_a
-            || markers.fonte
-            || markers.bold_chinese_source
-            || markers.chinese_excerpt
-            || markers.news_p
-            || markers.assessoria_de_imprensa
-            || markers.strong_fuentes
+            || markers.article_details
             || (markers.wp_block_table && markers.source)
             || (markers.ck_editor && markers.arabic_source)
-            || markers.data_byline_prefix
             || (markers.et_pb_post_content && markers.et_pb_text_inner)
-            || (markers.note_as_of && markers.jumplink)
-            || markers.self_generated
-            || markers.con_informaci_n_de
-            || markers.news_source_header
-            || markers.twitter_tweet
-            || markers.r_d_o
-            || markers.imagen_principal_de)
+            || (markers.note_as_of && markers.jumplink))
     {
         article_details::restore(&doc, &mut article.text);
     }
@@ -8686,110 +8600,50 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     }
     if !article.text.is_empty()
         && (markers.figcaption && (markers.table || markers.display_flex)
-            || markers.table_caption
-            || markers.sheet_wrapper
-            || markers.product_box_pros_cons
+            || markers.report_figures
             || (markers.field_item && markers.display_flex)
             || (markers.rich_text && markers.article_body_class)
-            || markers.stock_prices
             || (markers.hd_body_html && markers.table)
-            || markers.asset_outlook_inline
-            || markers.oil_matrix_brand_col
-            || markers.qsp_price_change_percent
-            || markers.data_s_ytd
             || (markers.accordion_section_content && markers.detail_text)
             || (markers.share_price_today && markers.financial_highlights)
             || (markers.label && markers.h1_strong)
-            || markers.data_chart
-            || markers.data_caption
-            || markers.td_paragraph_padding
             || (markers.figure
-                && (((markers.text_attributes || markers.text) && markers.svg)
-                    || (markers.plot && markers.legend)))
-            || markers.data_pane)
+                && ((markers.svg_text && markers.svg) || (markers.plot && markers.legend))))
     {
         report_figures::restore(&doc, &mut article.text);
     }
     if !article.text.is_empty()
         && (markers.article_summary
-            || markers.postie_post
-            || markers.cke_caption
-            || markers.story_contents_font_paragraph
+            || markers.report_details
             || (markers.bold_colon && markers.li && markers.p_strong))
     {
         report_figures::restore_details(&doc, &mut article.text);
     }
-    if !article.text.is_empty()
-        && (markers.news_description_content
-            || markers.article_standfirst
-            || markers.free_layout_area
-            || markers.portals_opener_content_page_content
-            || markers.article_body_mt_6
-            || markers.content_builder
-            || markers.news_columns)
-        && !*recovery_blocked
-    {
+    if !article.text.is_empty() && markers.opening_blocks && !*recovery_blocked {
         recovery::restore(&doc, &mut article.text);
     }
-    if !article.text.is_empty()
-        && (markers.research_rich_text
-            || markers.li_p_section
-            || markers.diary
-            || markers.xl65
-            || markers.ac_single_post_marquee_caption
-            || markers.content_highlight
-            || markers.aref_link
-            || markers.dash_link
-            || markers.ag_climate_card)
-        && !*recovery_blocked
-    {
+    if !article.text.is_empty() && markers.story_notes && !*recovery_blocked {
         story_notes::restore(&doc, &mut article.text);
     }
     if !article.text.is_empty()
-        && (markers.single_excerpt
-            || markers.standard_custom
-            || markers.tdb_block_inner
-            || markers.b_good_to_know_content
-            || markers.lf_gut_blog_post_cta_efference_lede
-            || markers.story_paragraph_figure
-            || markers.linha_fina
-            || markers.card_title
-            || markers.teaser_text
-            || markers.c_article_abstract
-            || markers.lead_art_figcaption
+        && (markers.openers
             || (markers.field_name_body && markers.field_type_text_with_summary)
-            || markers.b_lead_art
-            || markers.bajada_noticia
-            || markers.article_render_article
-            || markers.tier_price
             || (markers.entry_content
                 && (html.match_indices("<h1").nth(1).is_some() || markers.blank_div))
             || (markers.inner_link_tag && markers.h3)
-            || (markers.article_body_class && markers.aside_div)
-            || (markers.leading_relaxed && markers.article_body_class)
-            || markers.ql_editor
-            || (markers.article_body_class && markers.star))
+            || (markers.article_body_class && markers.body_opener))
         && !*recovery_blocked
     {
         decks::openers(&doc, &mut article.text, &HashSet::new());
     }
     if !article.text.is_empty()
-        && (markers.media_element_container
-            || markers.article_body_content
+        && (markers.anchored_lines
             || (markers.founded_in && markers.managing_director)
-            || markers.article_figure_caption
-            || (markers.figcaption_tag && (markers.photo_layout || markers.fig_caption))
+            || (markers.figcaption_tag && markers.photo_layout)
             || (markers.google_anno_sc && markers.article_body_class)
-            || markers.original_v2
-            || markers.gr_texto_articulo
-            || markers.legenda_foto
-            || markers.media_caption
-            || markers.pic_caption
             || (markers.wp_element_caption && markers.lightbox_trigger)
             || (markers.figcaption_tag && markers.entry_content && markers.noscript)
             || (markers.featured_video && markers.featured_media)
-            || markers.inline_image_image_embed_caption
-            || markers.cover_image
             || (markers.body_items_wrapper && markers.figcaption_tag))
     {
         anchored_lines::restore(&doc, &mut article.text);
@@ -8829,11 +8683,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = body;
         }
     }
-    if article.text.is_empty()
-        && html.contains("__NEXT_DATA__")
-        && !*recovery_blocked
-        && !*embedded_blocked
-    {
+    if article.text.is_empty() && markers.next_data && !*recovery_blocked && !*embedded_blocked {
         if let Some(body) = application_state::recover(&doc, html, url) {
             article.text = body;
         }
@@ -8843,7 +8693,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         && !*recovery_blocked
         && !*embedded_blocked
     {
-        if let Some(body) = nuxt_state::recover(&doc, html, url) {
+        if let Some(body) = nuxt_state::recover(&doc, url) {
             article.text = body;
         }
     }
@@ -8933,7 +8783,7 @@ fn syndicated_excerpt(doc: &Html, title: &str) -> Option<String> {
                     && (hidden(e, true, &empty, false, false)
                         || access_marker(e)
                         || hidden_control(e)
-                        || matches!(e.value().name(), "aside" | "footer" | "nav" | "template"))
+                        || matches!(e.value().name(), "aside" | "footer"))
             })
     {
         return None;
@@ -9210,15 +9060,8 @@ fn editorial_preview(doc: &Html, text: &str) -> Option<String> {
         .take(4)
         .find(|e| named(*e, "article-detail"))?;
     let lead = visible_heading(node, &empty);
-    if lead.chars().nth(49).is_none()
-        || desc
-            .chars()
-            .rev()
-            .zip(lead.chars().rev())
-            .take_while(|(a, b)| a == b)
-            .take(64)
-            .count()
-            < 64
+    let (suffix, _) = lead.char_indices().rev().nth(63)?;
+    if !desc.ends_with(&lead[suffix..])
         || text.contains(&lead)
         || std::iter::once(node)
             .chain(node.ancestors().filter_map(ElementRef::wrap))
@@ -9948,7 +9791,7 @@ fn linked_preview(doc: &Html, url: &str) -> Option<String> {
             let mut article = false;
             for node in std::iter::once(p).chain(p.ancestors().filter_map(ElementRef::wrap)) {
                 if hidden(node, true, &empty, false, false)
-                    || matches!(node.value().name(), "aside" | "nav" | "footer")
+                    || matches!(node.value().name(), "aside" | "footer")
                 {
                     return None;
                 }
@@ -10506,16 +10349,14 @@ fn expanded_fact(heading: ElementRef) -> Option<String> {
     let empty = HashSet::new();
     if children.next().is_some()
         || p.value().name() != "p"
-        || std::iter::once(fact)
-            .chain(fact.descendants().filter_map(ElementRef::wrap))
-            .any(|e| {
-                !matches!(
-                    e.value().name(),
-                    "div" | "p" | "strong" | "em" | "span" | "b" | "i"
-                ) || hidden_control(e)
-                    || hidden(e, true, &empty, false, false)
-                    || access_marker(e)
-            })
+        || fact.descendent_elements().any(|e| {
+            !matches!(
+                e.value().name(),
+                "div" | "p" | "strong" | "em" | "span" | "b" | "i"
+            ) || hidden_control(e)
+                || hidden(e, true, &empty, false, false)
+                || access_marker(e)
+        })
     {
         return None;
     }
@@ -12366,7 +12207,6 @@ fn parse_document(
     if h1.is_empty()
         && banner_title.is_none()
         && title == og
-        && title.contains(" - ")
         && title.split_once(" - ").is_some_and(|(left, right)| {
             left.split_whitespace().nth(2).is_some() && right.contains(": ")
         })
@@ -12393,9 +12233,7 @@ fn parse_document(
             let value = visible_heading(heading, segments);
             if value.split_whitespace().nth(2).is_none()
                 || !(title.contains(&value)
-                    && (value == og
-                        || value.ends_with(og)
-                        || (value == title && og.starts_with(&value))))
+                    && (value.ends_with(og) || (value == title && og.starts_with(&value))))
             {
                 continue;
             }
@@ -12416,7 +12254,7 @@ fn parse_document(
             }
         }
     }
-    if h1.is_empty() && title.contains('_') {
+    if h1.is_empty() {
         if let Some((lead, _)) = title.split_once('_') {
             if lead
                 .chars()

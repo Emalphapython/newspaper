@@ -54,10 +54,10 @@ pub(super) fn recover(doc: &Html, html: &str, url: &str) -> Option<(String, Stri
     let script = scripts.next()?;
     if scripts.next().is_some()
         || script.value().attrs().next().is_some()
-        || script.ancestors().filter_map(ElementRef::wrap).any(|e| {
-            matches!(e.value().name(), "template" | "noscript")
-                || hidden(e, true, &Default::default(), false, false)
-        })
+        || script
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|e| hidden(e, true, &Default::default(), false, false))
         || !success(script.text().next()?, key)
     {
         return None;

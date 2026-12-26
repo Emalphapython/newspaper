@@ -66,8 +66,7 @@ fn restore_opening(line: ElementRef, body: &mut String) {
         _ => {
             if !parent.child_elements().any(|f| {
                 f.value().name() == "figure"
-                    && f.child_elements()
-                        .any(|e| e.value().name() == "img" && !unrelated_detail(e))
+                    && f.child_elements().any(|e| e.value().name() == "img")
             }) || excluded(parent)
             {
                 return;
@@ -84,11 +83,7 @@ fn restore_opening(line: ElementRef, body: &mut String) {
         return;
     };
     let opening = text(p);
-    if opening.chars().count() < 30
-        || body.lines().next() != Some(&opening)
-        || unrelated_detail(line)
-        || excluded(line)
-    {
+    if opening.chars().count() < 30 || body.lines().next() != Some(&opening) || excluded(line) {
         return;
     }
     let value = text(line);
@@ -111,8 +106,7 @@ fn restore_profile(row: ElementRef, body: &mut String) {
         return;
     }
     for (n, label) in [(row, "Founded in:"), (other, "Managing director:")] {
-        if unrelated_detail(n)
-            || excluded(n)
+        if excluded(n)
             || n.child_elements().count() != 1
             || !n.child_elements().any(|s| {
                 s.value().name() == "span"
@@ -473,18 +467,18 @@ pub(super) fn restore(doc: &Html, body: &mut String) {
         if !(8..=600).contains(&value.chars().count()) || body.contains(&value) || excluded(block) {
             continue;
         }
+        // excluded(block) already checked every image, caption and wrapper.
         if figure
-            && (excluded_caption(line)
-                || !block.descendent_elements().any(|n| {
-                    n.value().name() == "img"
-                        && (n.attr("alt") == Some(value.as_str())
-                            || (n.attr("alt") == Some("")
-                                && line
-                                    .attr("class")
-                                    .is_some_and(|c| c.ends_with("__fig-caption"))
-                                && line.child_elements().count() == 1
-                                && value.chars().count() >= 20))
-                }))
+            && !block.descendent_elements().any(|n| {
+                n.value().name() == "img"
+                    && (n.attr("alt") == Some(value.as_str())
+                        || (n.attr("alt") == Some("")
+                            && line
+                                .attr("class")
+                                .is_some_and(|c| c.ends_with("__fig-caption"))
+                            && line.child_elements().count() == 1
+                            && value.chars().count() >= 20))
+            })
         {
             continue;
         }
@@ -535,7 +529,7 @@ pub(super) fn restore(doc: &Html, body: &mut String) {
             continue;
         };
         let right = text(next);
-        if schedule && (!left.contains(':') && !right.contains(':') || unrelated_detail(line)) {
+        if schedule && !left.contains(':') && !right.contains(':') {
             continue;
         }
         if left.chars().count() < 10 || right.chars().count() < 10 || unrelated_detail(next) {
@@ -549,6 +543,31 @@ pub(super) fn restore(doc: &Html, body: &mut String) {
             {
                 body.insert_str(i + left.len(), &format!("\n\n{value}"));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_requires_the_entire_figure_to_be_public() {
+        let selected =
+            "The survey reached 500 households.\n\nThe previous round reached 400 households.";
+        let caption = "Regional sample sizes";
+        for (attrs, extra, public) in [
+            ("", "", true),
+            ("class='locked'", "", false),
+            ("", "<span data-ad-slot='1'></span>", false),
+            ("", "<img hidden>", false),
+        ] {
+            let doc = Html::parse_document(&format!(
+                "<p>The survey reached 500 households.</p><figure {attrs}><img alt='{caption}'>{extra}<figcaption>{caption}</figcaption></figure><p>The previous round reached 400 households.</p>"
+            ));
+            let mut body = selected.to_owned();
+            restore(&doc, &mut body);
+            assert_eq!(body.contains(caption), public, "{attrs} {extra}");
         }
     }
 }

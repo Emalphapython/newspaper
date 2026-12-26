@@ -4,10 +4,8 @@ use scraper::{ElementRef, Html};
 use std::collections::HashSet;
 
 fn blocked(e: ElementRef) -> bool {
-    matches!(
-        e.value().name(),
-        "aside" | "nav" | "footer" | "form" | "a" | "button"
-    ) || access_marker(e)
+    matches!(e.value().name(), "aside" | "footer" | "form" | "a")
+        || access_marker(e)
         || hidden(e, true, &HashSet::new(), false, false)
 }
 

@@ -3,22 +3,18 @@ use super::{access_marker, hidden_control, next_element, normalize};
 use scraper::{ElementRef, Html};
 
 fn safe(e: ElementRef) -> bool {
-    std::iter::once(e)
-        .chain(e.ancestors().filter_map(ElementRef::wrap))
-        .chain(e.descendants().filter_map(ElementRef::wrap))
+    e.ancestors()
+        .chain(e.descendants())
+        .filter_map(ElementRef::wrap)
         .all(|n| {
             // A decorative empty icon in a byline has no text to recover.
             (!super::unrelated_detail(n)
                 || (n.value().name() == "i"
                     && n.attr("aria-hidden") == Some("true")
-                    && !n.has_children()))
-                && !super::sponsored_element(n)
-                && !access_marker(n)
+                    && !n.has_children()
+                    && !super::sponsored_element(n)
+                    && !access_marker(n)))
                 && !super::id_or_class(n).any(|c| super::RESTRICTED.is_match(c))
-                && !matches!(
-                    n.value().name(),
-                    "nav" | "aside" | "footer" | "template" | "form" | "script" | "style"
-                )
         })
 }
 
@@ -99,12 +95,9 @@ fn linked_credit(e: ElementRef) -> bool {
 
 fn editorial(e: ElementRef) -> bool {
     safe(e)
-        && std::iter::once(e)
-            .chain(
-                e.ancestors()
-                    .filter_map(ElementRef::wrap)
-                    .take_while(|a| a.value().name() != "body"),
-            )
+        && e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .take_while(|a| a.value().name() != "body")
             .chain(e.descendent_elements())
             .all(|n| !super::id_or_class(n).any(|c| super::NOISE.is_match(c)))
 }
@@ -1439,6 +1432,26 @@ pub(super) fn briefing(doc: &Html, text: &mut String) {
 #[cfg(test)]
 mod source_context_tests {
     use super::*;
+
+    #[test]
+    fn empty_byline_icon_still_obeys_access_and_sponsorship() {
+        for (attrs, allowed) in [
+            ("", true),
+            ("class='report-locked'", false),
+            ("rel='sponsored'", false),
+            ("class='members-only'", false),
+        ] {
+            let doc = Html::parse_document(&format!(
+                "<p>By A. Editor<i aria-hidden='true' {attrs}></i></p>"
+            ));
+            let p = doc
+                .root_element()
+                .descendent_elements()
+                .find(|e| e.value().name() == "p")
+                .unwrap();
+            assert_eq!(safe(p), allowed, "{attrs}");
+        }
+    }
 
     #[test]
     fn dated_note_belongs_to_the_same_guide() {

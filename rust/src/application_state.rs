@@ -1,5 +1,5 @@
 //! Recover explicit public article text from Next.js page data.
-use super::embedded::{active_script, conflicting_url, unpublished_or_restricted};
+use super::embedded::{conflicting_url, next_data, unpublished_or_restricted};
 use super::{hidden, normalize, open_graph, visible_heading};
 use scraper::{ElementRef, Html};
 
@@ -14,18 +14,7 @@ pub(super) fn recover(doc: &Html, html: &str, request: &str) -> Option<String> {
         return None;
     }
     let root = doc.root_element();
-    let mut scripts = root
-        .descendent_elements()
-        .filter(|e| active_script(*e) && e.attr("id") == Some("__NEXT_DATA__"));
-    let script = scripts.next()?;
-    let raw = script.text().next()?;
-    if scripts.next().is_some()
-        || script.attr("type") != Some("application/json")
-        || raw.len() > 1024 * 1024
-    {
-        return None;
-    }
-    let data: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let data = next_data(root)?;
     let page = &data["props"]["pageProps"];
     let route = data["page"].as_str();
     let numeric_route = route

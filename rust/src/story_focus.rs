@@ -2,20 +2,20 @@
 // corroboration of the headline and the opening before changing the winner.
 use super::*;
 
-pub(super) fn recover(doc: &Html, html: &str, article: &Article) -> Option<String> {
+pub(super) fn recover(
+    doc: &Html,
+    html: &str,
+    article: &Article,
+    markers: &markers::Markers,
+) -> Option<String> {
     let root = doc.root_element();
     let elements = || root.descendants().filter_map(ElementRef::wrap);
-    if !article.text.is_empty()
-        && (html.contains("ticker__list") && html.contains("post-content")
-            || html.contains("visitor__txt") && html.contains("article-body__text")
-            || html.contains("Article-chapo") && html.contains("Card-body")
-            || html.contains("data-pasar__table") && html.contains("paywall"))
-    {
-        if let Some(replacement) = widget_replacement(doc, html, article) {
+    if !article.text.is_empty() && has_widget(markers) {
+        if let Some(replacement) = widget_replacement(doc, html, article, markers) {
             return Some(replacement);
         }
     }
-    if html.contains("BreachWallWrapper") && access_denied(html) {
+    if markers.breach_wall_wrapper && access_denied(html) {
         let selected = normalize(&article.text);
         if elements()
             .filter(|e| {
@@ -33,18 +33,8 @@ pub(super) fn recover(doc: &Html, html: &str, article: &Article) -> Option<Strin
     }
     let title = open_graph(root, "og:title")?.trim();
     let description = open_graph(root, "og:description")?.trim();
-    if html.contains("article-data-table") && html.contains("custom-excerpt")
-        || html.contains("o-lt-show__main") && html.contains("c-collapse__content")
-        || html.contains("photostory-view")
-        || html.contains("register-login") && html.contains("post-excerpt")
-        || html.contains(r#"<header style="display:contents">"#)
-            && html.contains("</p></div></div><div class=")
-        || html.contains("login-signage") && html.contains("article-summary")
-        || article.text.contains('℃') && html.contains("weather-widget")
-    {
-        if let Some(body) = panel_report(doc, html, article, title, description) {
-            return Some(body);
-        }
+    if let Some(body) = panel_report(doc, html, article, title, description, markers) {
+        return Some(body);
     }
     if !article.title.is_empty()
         && title.starts_with(&article.title)
@@ -55,8 +45,7 @@ pub(super) fn recover(doc: &Html, html: &str, article: &Article) -> Option<Strin
             // A public header excerpt must match the published summary in full.
             // Unrelated premium navigation does not restrict visible chart prose.
             if !recovery_locked(doc, html)
-                && (!access_denied(html)
-                    || (text == description && html.contains("article-header__excerpt")))
+                && (!access_denied(html) || (text == description && markers.article_header_excerpt))
             {
                 return Some(text);
             }
@@ -76,7 +65,7 @@ pub(super) fn recover(doc: &Html, html: &str, article: &Article) -> Option<Strin
     {
         return None;
     }
-    if html.contains("n_details")
+    if markers.n_details
         && html.contains("n_head")
         && !recovery_locked(doc, html)
         && !embedded_restricted(doc, html)
@@ -98,7 +87,7 @@ pub(super) fn recover(doc: &Html, html: &str, article: &Article) -> Option<Strin
         return None;
     }
     // Separate paragraph wrappers can leave a single section as the winner.
-    if html.contains("text-paragraph") {
+    if markers.text_paragraph {
         if let Some(body) = anchored_sections(heading, article, &empty) {
             if !recovery_locked(doc, html) && !embedded_restricted(doc, html) {
                 return Some(body);
@@ -152,9 +141,25 @@ pub(super) fn recover(doc: &Html, html: &str, article: &Article) -> Option<Strin
     .then_some(text)
 }
 
+fn has_market_panel(markers: &markers::Markers) -> bool {
+    markers.data_pasar_table && markers.paywall
+}
+
+pub(super) fn has_widget(markers: &markers::Markers) -> bool {
+    markers.ticker_list && markers.post_content
+        || markers.visitor_txt && markers.article_body_text
+        || markers.article_chapo && markers.card_body
+        || has_market_panel(markers)
+}
+
 // A widget can win even with a clearly marked story. Require every selected
 // line to come from that widget and corroborate visible prose independently.
-fn widget_replacement(doc: &Html, html: &str, article: &Article) -> Option<String> {
+fn widget_replacement(
+    doc: &Html,
+    html: &str,
+    article: &Article,
+    markers: &markers::Markers,
+) -> Option<String> {
     let root = doc.root_element();
     let elements = || root.descendants().filter_map(ElementRef::wrap);
     let compact = |s: &str| s.split_whitespace().collect::<String>();
@@ -168,7 +173,7 @@ fn widget_replacement(doc: &Html, html: &str, article: &Article) -> Option<Strin
         let content = compact(&e.text().collect::<String>());
         !lines.is_empty() && lines.iter().all(|l| content.contains(l))
     };
-    if html.contains("data-pasar__table") && html.contains("paywall") && access_denied(html) {
+    if has_market_panel(markers) && access_denied(html) {
         let panels: Vec<_> = elements()
             .filter(|e| {
                 named(*e, "paywall")
@@ -200,7 +205,7 @@ fn widget_replacement(doc: &Html, html: &str, article: &Article) -> Option<Strin
             && e.ancestors().filter_map(ElementRef::wrap).all(clean)
             && e.descendants().filter_map(ElementRef::wrap).all(clean)
     };
-    if html.contains("Article-chapo") && elements().any(|e| named(e, "Card-body") && owns(e)) {
+    if markers.article_chapo && elements().any(|e| named(e, "Card-body") && owns(e)) {
         // A separate public standfirst may precede a locked story.
         // Mobile and desktop copies may coexist. Try every matching
         // opening before returning an empty body for the caller to retry.
@@ -242,7 +247,7 @@ fn widget_replacement(doc: &Html, html: &str, article: &Article) -> Option<Strin
     if stories.next().is_some() {
         return None;
     }
-    if html.contains("visitor__txt") {
+    if markers.visitor_txt {
         let visitor = story
             .child_elements()
             .find(|e| named(*e, "visitor") && owns(*e))?;
@@ -308,7 +313,21 @@ fn panel_report(
     article: &Article,
     title: &str,
     description: &str,
+    markers: &markers::Markers,
 ) -> Option<String> {
+    let table_layout = markers.article_data_table && markers.custom_excerpt;
+    let collapse_layout = markers.o_lt_show_main && markers.c_collapse_content;
+    let registration_layout = markers.register_login && markers.post_excerpt;
+    if !(table_layout
+        || collapse_layout
+        || markers.photostory_view
+        || registration_layout
+        || markers.header_style_display_contents && markers.paragraph_wrapper_end
+        || markers.login_signage && markers.article_summary
+        || markers.weather_widget && article.text.contains('℃'))
+    {
+        return None;
+    }
     let empty = HashSet::new();
     let elements = || {
         doc.root_element()
@@ -322,7 +341,6 @@ fn panel_report(
                 !hidden(a, true, &empty, false, false)
                     && !unrelated_detail(a)
                     && !id_or_class(a).any(|v| RESTRICTED.is_match(v))
-                    && a.value().name() != "dialog"
                     && !named(a, "teaser")
             })
     };
@@ -334,7 +352,7 @@ fn panel_report(
     {
         return None;
     }
-    if html.contains("article-data-table") && html.contains("custom-excerpt") {
+    if table_layout {
         let mut tables =
             elements().filter(|e| e.value().name() == "table" && named(*e, "article-data-table"));
         let table = tables.next()?;
@@ -412,10 +430,7 @@ fn panel_report(
         }
         return (ranked && anchored).then(|| lines.join("\n\n"));
     }
-    if html.contains("o-lt-show__main")
-        && html.contains("c-collapse__content")
-        && !embedded_restricted(doc, html)
-    {
+    if collapse_layout && !embedded_restricted(doc, html) {
         let mut mains = elements().filter(|e| named(*e, "o-lt-show__main"));
         let main = mains.next()?;
         let story = main
@@ -492,7 +507,7 @@ fn panel_report(
     }
     // The registration modal can contain several headings of its own.
     // Replace it only when every selected line belongs to the same modal.
-    if html.contains("register-login") && html.contains("post-excerpt") {
+    if registration_layout {
         let mut excerpts = elements().filter(|e| named(*e, "post-excerpt"));
         let excerpt = excerpts.next()?;
         let story = excerpt.parent().and_then(ElementRef::wrap)?;
@@ -533,7 +548,7 @@ fn panel_report(
     let contains_selection =
         |e: ElementRef| normalize(&e.text().collect::<Vec<_>>().join(" ")).contains(&selected);
     let ancestors = || head.ancestors().filter_map(ElementRef::wrap);
-    if html.contains("login-signage") {
+    if markers.login_signage {
         // A paid continuation may follow the public summary. Read only
         // plain text and breaks matching the entire published description.
         let story = ancestors().find(|e| e.value().name() == "article")?;
@@ -640,7 +655,7 @@ fn panel_report(
     }
     // A lead in a separate wrapper can lose to the adjacent, longer
     // block. Both must use the same paragraph and container classes.
-    if html.contains(r#"<header style="display:contents">"#)
+    if markers.header_style_display_contents
         && !article.text.contains(description)
         && headline == article.title
     {
@@ -715,10 +730,7 @@ fn confirmed_report(root: ElementRef, article: &Article, description: &str) -> O
                 !hidden(a, true, &empty, false, false)
                     && !access_marker(a)
                     && !hidden_control(a)
-                    && !matches!(
-                        a.value().name(),
-                        "aside" | "nav" | "footer" | "form" | "dialog"
-                    )
+                    && !matches!(a.value().name(), "aside" | "footer" | "form")
                     && !a
                         .attr("role")
                         .is_some_and(|role| role.eq_ignore_ascii_case("complementary"))
@@ -1181,7 +1193,7 @@ mod tests {
  article.title=title.into();
  article.text=winner.into();
  let markup=format!("<meta property='og:title' content='{title}'><meta property='og:description' content='{lead}'><h1>{title}</h1><div>{body}</div>");
- let recover_page=|s:&str|recover(&Html::parse_document(s),s,&article);
+ let recover_page=|s:&str|recover(&Html::parse_document(s),s,&article,&markers::Markers::scan(s));
  assert!(recover_page(&markup).unwrap().contains("revised projections"));
  assert!(recover_page(&markup.replace("</h1><div>", "</h1><div hidden>")).is_none());
  assert!(recover_page(&markup.replace(&format!("content='{lead}'"), "content='Other news'")).is_none());

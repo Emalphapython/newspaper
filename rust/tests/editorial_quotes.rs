@@ -9,6 +9,21 @@ fn attributed_opening() {
     assert!(parse(&page, "en").text.starts_with("Elég volt"));
 }
 #[test]
+fn quoted_statement_beyond_the_scoring_depth() {
+    let quote =
+        "“The loan will cover the full cost of the first three schools,” the minister said.";
+    let page = format!(
+        "<div><p>{INTRO}</p><div><div><div><p>{quote}</p></div></div></div><p>{END}</p></div>"
+    );
+    assert_eq!(
+        parse(&page, "en").text,
+        format!("{INTRO}\n\n{quote}\n\n{END}")
+    );
+    let ad = page.replace("<div><div><div>", "<div class='ad'><div><div>");
+    assert_eq!(parse(&ad, "en").text, format!("{INTRO}\n\n{END}"));
+}
+
+#[test]
 fn nested_editorial_quote() {
     let q =
         "It’s an overlapping stable of advocacy vehicles spanning the capital and the countryside.";

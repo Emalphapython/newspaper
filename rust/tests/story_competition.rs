@@ -24,6 +24,19 @@ fn structured_breaks_beat_ticker() {
     assert!(!compete(&body.replace("id=", "hidden id="), &other()).contains(REPORT));
 }
 #[test]
+fn verified_wire_report_beats_contact_list() {
+    let story = format!("<div itemprop='articleBody'>[Wire] {REPORT}</div>");
+    let contacts = "<div class='contact'><ul>
+        <li>For corrections, please email our editorial team at desk@example.test.</li>
+        <li>Our office is registered in the city and was established in 2021.</li>
+        <li>The editor handles all requests for additional information about the paper.</li>
+        <li>Copyright belongs to the publisher and all rights are reserved.</li>
+        </ul></div>";
+    assert_eq!(compete(&story, contacts), format!("[Wire] {REPORT}"));
+    let unrelated = story.replace("[Wire]", "Unconfirmed details");
+    assert!(!compete(&unrelated, contacts).contains(REPORT));
+}
+#[test]
 fn repeated_article_lead_beats_navigation() {
     let body=format!("<article><header><div><p class='lead'>{REPORT}</p></div></header><div><p>City news: {REPORT}</p></div></article>");
     let text = compete(&body, &other());
