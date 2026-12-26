@@ -395,6 +395,42 @@ fn month(value: &str) -> Option<u32> {
     .map(|index| index as u32 + 1)
 }
 
+// A complete, local publication stamp from an identified story footer.
+// Do not search arbitrary prose or dates on neighboring stories.
+pub(super) fn spanish_stamp(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let (day, rest) = lower.split_once(" de ")?;
+    let (month, rest) = rest.split_once(" de ")?;
+    let (year, time) = rest.split_once(" a las ")?;
+    let months = [
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
+    ];
+    let month = months.iter().position(|m| *m == month)? as u32 + 1;
+    if year.len() != 4
+        || day.len() > 2
+        || !day.bytes().all(|b| b.is_ascii_digit())
+        || time.is_empty()
+    {
+        return None;
+    }
+    let year = year.parse().ok()?;
+    if !(1900..=2099).contains(&year) {
+        return None;
+    }
+    calendar(year, month, day.parse().ok()?, time)
+}
+
 fn calendar(year: u32, month: u32, day: u32, tail: &str) -> Option<String> {
     let days = match month {
         2 if year.rem_euclid(4) == 0
