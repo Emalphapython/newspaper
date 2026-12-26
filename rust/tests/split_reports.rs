@@ -30,6 +30,12 @@ fn keep_the_public_lead_immediately_before_imported_prose() {
     let url = "https://local.example/news/funding";
     assert_eq!(parse_with_url(&linked, url, "en").text, body);
     for conflict in [
+        format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","isPublic":false}}</script>{linked}"#
+        ),
+        format!(
+            r#"<script type="application/ld+json">{{"@graph":[{{"@type":"NewsArticle","deletedAt":"2026-05-01"}}]}}</script>{linked}"#
+        ),
         linked.replace("/news/funding", "/news/other"),
         linked.replace("/news/funding", "//other.example/news/funding"),
         format!("<base href='https://other.example/'>{linked}"),

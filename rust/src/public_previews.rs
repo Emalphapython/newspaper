@@ -122,7 +122,7 @@ pub(super) fn ad_column(doc: &Html, url: &str, article: &super::Article) -> Opti
         || !heading.ancestors().any(|n| n.id() == grid.id())
         || super::visible_heading(heading, &HashSet::new()) != title
         || !consecutive(root, heading, body)
-        || embedded::disputed_publication(root)
+        || embedded::disputed_publication(root, url)
     {
         return None;
     }
@@ -134,6 +134,8 @@ pub(super) fn ad_column(doc: &Html, url: &str, article: &super::Article) -> Opti
                 if n == grid {
                     super::unrelated_detail(n)
                         || embedded::conflicting_region(n, url)
+                        || n.attr("data-article-id").is_some()
+                        || n.attr("id").is_some_and(|id| super::NOISE.is_match(id))
                         || n.value().classes().any(|c| c != "container" && !layout(c))
                 } else {
                     contested(n, url)
@@ -264,7 +266,7 @@ pub(super) fn markdown(doc: &Html, url: &str, article: &super::Article) -> Optio
                 && n.attr("name") == Some("og:url")
                 && n.attr("content") != Some(url)
         })
-        || super::embedded::disputed_publication(root)
+        || super::embedded::disputed_publication(root, url)
     {
         return None;
     }

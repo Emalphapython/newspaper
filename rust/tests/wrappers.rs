@@ -31,13 +31,42 @@ fn ad_columns_around_the_page_do_not_hide_verified_reporting() {
             r#""requiresLogin":true"#,
             r#""isPublished":false"#,
             r#""isDraft":true"#,
+            r#""isRestricted":true"#,
+            r#""isDeleted":true"#,
+            r#""isPublic":false"#,
+            r#""deletedAt":"2026-07-01""#,
+            r#""hasPart":[{"isRestricted":true}]"#,
+            r#""mainEntity":{"isRestricted":true}"#,
         ] {
-            let flagged = format!(
-                r#"<script type="application/ld+json">{{"@type":"NewsArticle","headline":"{title}",{flag}}}</script>{report}"#
-            );
-            assert!(parse(&flagged, "en").text.is_empty());
+            for data in [
+                format!(r#"{{"@type":"NewsArticle","headline":"{title}",{flag}}}"#),
+                format!(r#"{{{flag},"@graph":[{{"@type":"NewsArticle"}}]}}"#),
+                format!(r#"[{{"@graph":[{{"@type":"NewsArticle",{flag}}}]}}]"#),
+            ] {
+                let flagged =
+                    format!(r#"<script type="application/ld+json">{data}</script>{report}"#);
+                assert!(parse(&flagged, "en").text.is_empty(), "{data}");
+            }
         }
+        let public = format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","isPublic":true,"isRestricted":false,"deletedAt":null}}</script>{report}"#
+        );
+        assert_eq!(parse(&public, "en").text, body);
+        // A page-level membership label can coexist with a visible story.
+        // The label never authorizes a hidden or explicitly gated region.
+        let labeled = format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","isMembersOnly":true}}</script>{report}"#
+        );
+        assert_eq!(parse(&labeled, "en").text, body);
         for other in [
+            labeled.replace("class=\"article-body\"", "class=\"article-body\" hidden"),
+            labeled.replace(
+                "class=\"article-body\"",
+                "class=\"article-body\" data-access='members-only'",
+            ),
+            public.replace("<script ", "<script data-private='true' "),
+            report.replace("<main><div ", "<main><div id='ads' "),
+            report.replace("<main><div ", "<main><div data-article-id='other' "),
             report
                 .replace("<main>", "<aside>")
                 .replace("</main>", "</aside>"),

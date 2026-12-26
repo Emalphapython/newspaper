@@ -112,7 +112,7 @@ pub(super) fn extract(doc: &Html, url: &str) -> Option<(String, Option<String>)>
     if meta("og:url")?.trim_end_matches('/') != url.trim_end_matches('/')
         || lead.chars().nth(39).is_none()
         || title.trim().is_empty()
-        || (nested && embedded::disputed_publication(root))
+        || (nested && embedded::disputed_publication(root, url))
     {
         return None;
     }
@@ -149,9 +149,6 @@ pub(super) fn extract(doc: &Html, url: &str) -> Option<(String, Option<String>)>
             continue;
         }
         let data: serde_json::Value = serde_json::from_str(raw).ok()?;
-        if nested && embedded::unpublished_or_restricted(&data) {
-            return None;
-        }
         for video in data
             .as_array()
             .or_else(|| data["@graph"].as_array())

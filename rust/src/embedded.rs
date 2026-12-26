@@ -997,29 +997,39 @@ pub(crate) fn next_post(doc: &Html, url: &str, language: &str) -> Option<String>
     text.starts_with(lead).then_some(text)
 }
 
-// On a page with no selected body, don't recover copy from a draft or a
-// report that declares a subscription or login requirement in JSON-LD.
-pub(super) fn disputed_publication(root: ElementRef) -> bool {
+// A page-wide membership label is not enough to disqualify visible prose.
+// Check explicit restrictions and publication state on the document and
+// its components. JSON nesting is bounded by serde_json's recursion limit.
+pub(super) fn disputed_publication(root: ElementRef, url: &str) -> bool {
+    fn conflict(v: &serde_json::Value) -> bool {
+        if let Some(items) = v.as_array() {
+            return items.iter().any(conflict);
+        }
+        unpublished_or_restricted(v)
+            || v.get("isPublic").is_some_and(|x| x != true)
+            || !v["deletedAt"].is_null()
+            || ["requiresLogin", "isRestricted", "isDeleted"]
+                .iter()
+                .any(|k| v.get(*k).is_some_and(|x| x != false))
+            || v.get("status")
+                .is_some_and(|x| x != "published" && x != "publish")
+            || ["@graph", "mainEntity", "hasPart"]
+                .iter()
+                .any(|k| v.get(*k).is_some_and(conflict))
+    }
     root.descendent_elements()
         .filter(|n| public_copy::structured_script(*n))
         .any(|script| {
+            if crate::hidden_control(script) || conflicting_region(script, url) {
+                return true;
+            }
             let Some(raw) = script.text().next().filter(|s| s.len() <= 262144) else {
                 return true;
             };
             let Ok(data) = serde_json::from_str::<serde_json::Value>(raw) else {
                 return true;
             };
-            data.as_array()
-                .or_else(|| data["@graph"].as_array())
-                .map(Vec::as_slice)
-                .unwrap_or_else(|| std::slice::from_ref(&data))
-                .iter()
-                .any(|v| {
-                    unpublished_or_restricted(v)
-                        || v.get("requiresLogin").is_some_and(|x| x != false)
-                        || v.get("status")
-                            .is_some_and(|x| x != "published" && x != "publish")
-                })
+            conflict(&data)
         })
 }
 
