@@ -2765,6 +2765,25 @@ fn headline_feed(table: ElementRef) -> bool {
     count >= 2
 }
 
+// A carousel can repeat its headlines as buttons outside the slides.
+// Require a numbered slide action and a heading as the only element.
+fn slide_control(heading: ElementRef) -> bool {
+    let Some(parent) = heading.parent().and_then(ElementRef::wrap) else {
+        return false;
+    };
+    let Some((action, arg)) = parent.attr("onclick").and_then(|v| v.split_once('(')) else {
+        return false;
+    };
+    let action = action.trim();
+    (action == "slide" || action.ends_with("Slide") || action.ends_with("_slide"))
+        && arg
+            .trim()
+            .trim_end_matches(';')
+            .strip_suffix(')')
+            .is_some_and(|n| n.trim().parse::<u32>().is_ok())
+        && parent.child_elements().nth(1).is_none()
+}
+
 fn hidden_except_svg(
     e: ElementRef,
     in_story: bool,
@@ -2773,7 +2792,7 @@ fn hidden_except_svg(
     branding: bool,
 ) -> bool {
     let tag = e.value().name();
-    if tag == "table" && headline_feed(e) {
+    if (tag == "table" && headline_feed(e)) || (heading_tag(tag) && slide_control(e)) {
         return true;
     }
     // These elements cannot be article prose, even inside a story or on
@@ -3229,7 +3248,9 @@ fn finish(b: &mut Block, parents: &[Block], words: &Words, passages: &mut Vec<Pa
     let supplement = std::mem::take(&mut b.table_text) || b.supplement || b.status;
     let linked = std::mem::take(&mut b.linked);
     let unlinked_bytes = std::mem::take(&mut b.unlinked_bytes);
-    let link_heavy = linked > raw.raw().len() / 2;
+    // Indentation outside an anchor is not editorial heading text.
+    let link_heavy =
+        linked > raw.raw().len() / 2 || (b.heading_tag && linked != 0 && unlinked_bytes == 0);
     let linked_heading = std::mem::take(&mut b.linked_heading);
     let introduces_quote = std::mem::take(&mut b.introduces_quote);
     let sentence_before_link = std::mem::take(&mut b.sentence_before_link);
@@ -8733,6 +8754,10 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = body;
         }
     }
+    // Leave embedded story recovery and the caller's retries available.
+    if markers.figcaption && placeholder_credit(&doc, &article.text) {
+        article.text.clear();
+    }
     if article.text.is_empty()
         && markers.fusion_global_content
         && !*recovery_blocked
@@ -10127,6 +10152,38 @@ fn visible_heading(e: ElementRef, segments: &HashSet<&str>) -> String {
         }
     }
     normalize(&text)
+}
+
+// Only discard a generic photo label when the entire selection is its
+// caption and a separate source element accounts for the rest of the text.
+fn placeholder_credit(doc: &Html, text: &str) -> bool {
+    if text.len() > 256 || text.contains('\n') {
+        return false;
+    }
+    let Some((label, credit)) = text.split_once('|') else {
+        return false;
+    };
+    if !matches!(
+        label.trim(),
+        "Ilustrační foto" | "Ilustračné foto" | "File photo" | "Stock photo"
+    ) || credit.trim().is_empty()
+    {
+        return false;
+    }
+    doc.root_element().descendent_elements().any(|caption| {
+        caption.value().name() == "figcaption"
+            && caption
+                .parent()
+                .and_then(ElementRef::wrap)
+                .is_some_and(|p| p.value().name() == "figure")
+            && caption.child_elements().any(|e| {
+                e.value()
+                    .classes()
+                    .any(|c| c.ends_with("-source") || matches!(c, "source" | "credit"))
+                    && normalize(&e.text().collect::<String>()) == credit.trim()
+            })
+            && normalize(&caption.text().collect::<String>()) == text
+    })
 }
 
 fn breadcrumb_only(doc: &Html, text: &str) -> bool {
