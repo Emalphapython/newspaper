@@ -618,6 +618,52 @@ fn premium_attribute(e: ElementRef) -> bool {
     })
 }
 
+// A completed insertion can continue an existing article column instead of
+// starting a separate one. Require one matching body and its original slot.
+pub(super) fn continuation<'a>(
+    winner: ElementRef<'a>,
+    segments: &HashSet<&str>,
+) -> Option<ElementRef<'a>> {
+    if segments.is_empty() {
+        return None;
+    }
+    let parent = winner.parent().and_then(ElementRef::wrap)?;
+    let (lead, slot, tail) = if parent.attr("id").is_some_and(|id| segments.contains(id)) {
+        (
+            parent.prev_siblings().find_map(ElementRef::wrap)?,
+            parent,
+            winner,
+        )
+    } else {
+        let slot = super::next_element(winner)?;
+        (winner, slot, slot.child_elements().next()?)
+    };
+    if slot.value().name() != "div"
+        || !segments.contains(slot.attr("id")?)
+        || slot.child_elements().nth(1).is_some()
+    {
+        return None;
+    }
+    let marker = super::next_element(slot)?;
+    if marker.value().name() != "template"
+        || !marker.attr("id")?.starts_with("P:")
+        || super::restricted_region(marker)
+        || super::noneditorial_attributes(marker)
+    {
+        return None;
+    }
+    let mut bases = tail
+        .value()
+        .classes()
+        .filter_map(|c| c.strip_suffix("-continuation"))
+        .filter(|s| s.ends_with("article-body"));
+    let base = bases.next()?;
+    if bases.next().is_some() || !named(lead, base) || !named(tail, base) {
+        return None;
+    }
+    Some(if lead == winner { tail } else { lead })
+}
+
 pub(super) fn streamed_body(e: ElementRef, segments: &HashSet<&str>) -> bool {
     // Score a story made entirely of completed sibling boundaries as one body.
     // Otherwise a long opening can outscore every later section on its own.

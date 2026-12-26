@@ -1,10 +1,24 @@
 use super::{hidden, normalize, open_graph, visible_heading};
 use scraper::{ElementRef, Html};
 
+// An abbreviated month can make a publication line score as a sentence.
+// Only a separately verified video synopsis may replace this exact form.
+pub(super) fn publication_only(text: &str) -> bool {
+    static TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^Published:\s+[a-z]{3,9}\.?\s+[0-9]{1,2},\s+[0-9]{4}\s+at\s+[0-9]{1,2}:[0-9]{2}\s+[AP]M\s+[A-Z]{2,5}(?:\s*\|\s*Updated:\s+[0-9]+\s+(?:minutes?|hours?|days?)\s+ago)?$",
+        ).unwrap()
+    });
+    text.len() <= 128 && TIME.is_match(text)
+}
+
 fn public(e: ElementRef) -> bool {
     std::iter::once(e)
         .chain(e.ancestors().filter_map(ElementRef::wrap))
         .all(|n| {
+            if super::unrelated_detail(n) || super::restricted_region(n) {
+                return false;
+            }
             !hidden(n, true, &Default::default(), false, false)
                 || (n.value().name() == "div"
                     && n.attr("class") == Some("main")
@@ -86,6 +100,13 @@ pub(super) fn extract(doc: &Html, url: &str) -> Option<String> {
     }
     nodes()
         .filter(|e| matches!(e.value().name(), "p" | "figcaption"))
-        .find(|e| public(*e) && visible_heading(*e, &Default::default()) == summary)
+        .find(|e| {
+            public(*e)
+                && super::filtered_text(*e, |child| {
+                    super::unrelated_detail(child)
+                        || super::restricted_region(child)
+                        || hidden(child, true, &Default::default(), false, false)
+                }) == summary
+        })
         .map(|_| summary)
 }
