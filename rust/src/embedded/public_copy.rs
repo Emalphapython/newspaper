@@ -18,11 +18,16 @@ pub(crate) fn conflicting_region(e: ElementRef, url: &str) -> bool {
 }
 
 pub(crate) fn conflicting_attributes(e: ElementRef, url: &str) -> bool {
+    matches!(
+        e.value().name(),
+        "aside" | "nav" | "footer" | "form" | "dialog" | "a" | "button" | "noscript"
+    ) || conflicting_labels(e, url)
+}
+
+// A link or publication footer may supply identity evidence even when
+// it cannot supply body text. Respect the same labels on those nodes.
+pub(crate) fn conflicting_labels(e: ElementRef, url: &str) -> bool {
     crate::noneditorial_attributes(e)
-        || matches!(
-            e.value().name(),
-            "aside" | "nav" | "footer" | "form" | "dialog" | "a" | "button" | "noscript"
-        )
         || crate::id_or_class(e).any(|s| {
             s.split(['-', '_', ' ']).any(|word| {
                 matches!(

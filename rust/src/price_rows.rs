@@ -27,6 +27,104 @@ fn excluded(e: ElementRef) -> bool {
 fn words(e: ElementRef) -> String {
     normalize(&e.text().collect::<String>())
 }
+
+// Short items rarely look like prose on their own. A colon at the end of
+// the selected report can introduce them. Require the final two paragraphs
+// in the same container, followed directly by one unlinked list.
+pub(super) fn final_list(doc: &Html, url: &str, body: &mut String) {
+    let Some((before, cue)) = body.rsplit_once("\n\n") else {
+        return;
+    };
+    let previous = before.rsplit("\n\n").next().unwrap_or_default();
+    if cue.chars().nth(19).is_none() || previous.chars().nth(39).is_none() {
+        return;
+    }
+    let blocked = |e: ElementRef| {
+        excluded(e)
+            || super::story_focus::conflicts(e, url)
+            || super::hidden(e, true, &Default::default(), false, false)
+            // Malformed, nested class assignments can disguise a signup
+            // widget and parse as an unrelated attribute.
+            || e.attr("class").is_some_and(|s| s.contains("class="))
+            || named(e, "nav")
+            || named(e, "comments")
+            || e.attr("aria-label").is_some_and(|v| NOISE.is_match(v))
+    };
+    let mut leads = doc
+        .root_element()
+        .descendent_elements()
+        .filter(|e| e.value().name() == "p" && words(*e) == cue);
+    let Some(lead) = leads.next() else { return };
+    if leads.next().is_some()
+        || lead
+            .descendent_elements()
+            .chain(lead.ancestors().filter_map(ElementRef::wrap))
+            .any(blocked)
+        || !lead
+            .prev_siblings()
+            .filter_map(ElementRef::wrap)
+            .find(|e| e.value().name() == "p")
+            .is_some_and(|p| words(p) == previous && !blocked(p))
+    {
+        return;
+    }
+    let Some(list) = lead
+        .next_siblings()
+        .find(|n| {
+            n.value().is_element() || n.value().as_text().is_some_and(|s| !s.trim().is_empty())
+        })
+        .and_then(ElementRef::wrap)
+    else {
+        return;
+    };
+    if !matches!(list.value().name(), "ul" | "ol")
+        || blocked(list)
+        || list
+            .children()
+            .any(|n| n.value().as_text().is_some_and(|s| !s.trim().is_empty()))
+    {
+        return;
+    }
+    let mut rows = Vec::new();
+    for item in list.child_elements() {
+        if rows.len() == 40
+            || item.value().name() != "li"
+            || blocked(item)
+            || item.descendent_elements().skip(1).any(|e| {
+                blocked(e)
+                    || !matches!(
+                        e.value().name(),
+                        "em" | "strong" | "span" | "b" | "i" | "sup" | "sub"
+                    )
+            })
+        {
+            return;
+        }
+        let line = words(item);
+        if !line.chars().any(char::is_alphabetic)
+            || line.len() > 480
+            || line.contains('…')
+            || line.ends_with("...")
+            || rows.contains(&line)
+            || matches!(
+                line.to_lowercase().as_str(),
+                "read more"
+                    | "home"
+                    | "latest news"
+                    | "sign in"
+                    | "sign up"
+                    | "subscribe"
+                    | "related articles"
+            )
+        {
+            return;
+        }
+        rows.push(line);
+    }
+    let anchor = cue.to_owned();
+    patch(body, &anchor, &rows);
+}
+
 fn row(s: &str) -> bool {
     s.split_once(':').is_some_and(|(label, value)| {
         label.chars().any(char::is_alphabetic)

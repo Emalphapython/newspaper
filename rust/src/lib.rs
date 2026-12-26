@@ -8836,6 +8836,29 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = body;
         }
     }
+    if markers.article_end
+        && !url.is_empty()
+        && article.dates.is_empty()
+        && (40..=1200).contains(&article.text.len())
+        && (!article.text.contains('\n') || article.text.matches("\n\n").count() == 1)
+    {
+        if let Some((title, body, date)) = story_focus::linked_report(&doc, url, &article) {
+            if !*recovery_blocked && !*embedded_blocked {
+                article.title = title;
+                article.text = body;
+                article.dates = date.into_iter().collect();
+                article.publish_date = date::resolve(url, &article.dates);
+            }
+        }
+    }
+    if markers.writer_bio && !article.text.is_empty() && !*recovery_blocked && !*embedded_blocked {
+        if let Some((body, date)) = story_focus::report_before_bio(&doc, url, &article) {
+            article.text = body;
+            if let Some(stamp) = date {
+                fill_publication(&mut article, stamp);
+            }
+        }
+    }
     if !article.text.is_empty() && markers.editorial_insets {
         editorial_insets(&doc, &mut article.text);
     }
@@ -8942,6 +8965,9 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         && !*recovery_blocked
     {
         price_rows::restore(&doc, &mut article.text);
+    }
+    if article.text.ends_with([':', '：']) && !*recovery_blocked && !*embedded_blocked {
+        price_rows::final_list(&doc, url, &mut article.text);
     }
     if article
         .text

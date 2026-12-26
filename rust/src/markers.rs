@@ -109,6 +109,8 @@ layout_markers! {
     data_pasar_table: "data-pasar__table",
     paywall: "paywall",
     story_focus: "data-ga-body" | "chartanalyse" | "kotegTitle" | "video-abstract" | "articleView",
+    article_end: "</article>" | "</ARTICLE>",
+    writer_bio: "author-bio-text" | "author__bio-text" | "author-biography",
     photostory_view: "photostory-view",
     article_data_table: "article-data-table",
     custom_excerpt: "custom-excerpt",

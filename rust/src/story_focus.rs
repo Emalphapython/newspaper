@@ -1195,6 +1195,431 @@ pub(super) fn trailing_gallery(heading: ElementRef, title: Option<&str>) -> bool
         })
 }
 
+// An author biography can win the prose score on a video story whose
+// actual report uses line breaks. Require an exact biography match and
+// bind the alternative to the same visible heading and page.
+pub(super) fn report_before_bio(
+    doc: &Html,
+    url: &str,
+    article: &Article,
+) -> Option<(String, Option<String>)> {
+    let root = doc.root_element();
+    let title = embedded::unique_meta(root, url, "og:title")?;
+    if title != article.title || title.is_empty() || embedded::conflicting_url(root, url) {
+        return None;
+    }
+    let mut heads = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1");
+    let head = heads.next()?;
+    let owner = head.parent().and_then(ElementRef::wrap)?;
+    let public = |e: ElementRef| {
+        !conflicts(e, url) && !noneditorial_detail(e) && !id_or_class(e).any(|s| NOISE.is_match(s))
+    };
+    if heads.next().is_some()
+        || visible_heading(head, &HashSet::new()) != title
+        || head
+            .descendent_elements()
+            .chain(head.ancestors().filter_map(ElementRef::wrap))
+            .any(|e| !public(e))
+        || !head
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|e| matches!(e.value().name(), "main" | "article"))
+    {
+        return None;
+    }
+    let mut date = None;
+    let mut copy = None;
+    let mut bio = None;
+    for node in root.descendent_elements() {
+        if embedded::structured_script(node) {
+            if date.is_some()
+                || !public(node.parent().and_then(ElementRef::wrap)?)
+                || conflicts(node, url)
+            {
+                return None;
+            }
+            let raw = node.text().next().filter(|s| s.len() <= 262144)?;
+            let data: serde_json::Value = serde_json::from_str(raw).ok()?;
+            let media = &data["mainEntityOfPage"];
+            if data["@type"] != "WebPage"
+                || data["url"] != url
+                || data["headline"] != title
+                || media["@type"] != "VideoObject"
+                || media["name"] != title
+                || [&data, media].into_iter().any(|part| {
+                    embedded::disputed_state(part)
+                        || !part["articleBody"].is_null()
+                        || ["canonicalUrl", "url"]
+                            .iter()
+                            .any(|k| part.get(*k).is_some_and(|v| v != url))
+                })
+            {
+                return None;
+            }
+            let raw = data["datePublished"].as_str()?.to_owned();
+            date = Some(date::resolve("", &[raw])?);
+        }
+        if node.value().name() == "meta"
+            && [node.attr("name"), node.attr("property")].contains(&Some("twitter:title"))
+            && node.attr("content") != Some(title)
+        {
+            return None;
+        }
+        if node.value().name() == "div"
+            && (node.attr("data-element") == Some("page-description-body")
+                || has_itemprop(node, "description"))
+            && (copy.replace(node).is_some() || node.parent() != Some(*owner) || !public(node))
+        {
+            return None;
+        }
+        if node.value().name() == "p"
+            && ["author-bio-text", "author__bio-text", "author-biography"]
+                .iter()
+                .any(|key| named(node, key))
+        {
+            let profile = normalize(&node.text().collect::<String>());
+            if profile.is_empty() || !article.text.ends_with(&profile) {
+                continue;
+            }
+            let parent = node.parent().and_then(ElementRef::wrap)?;
+            if bio.replace(profile).is_some()
+                || copy.is_none()
+                || !named(parent, "author-bio")
+                || !node.ancestors().any(|p| p.id() == owner.id())
+                || node
+                    .descendent_elements()
+                    .chain(
+                        node.ancestors()
+                            .filter_map(ElementRef::wrap)
+                            .take_while(|p| *p != owner),
+                    )
+                    .any(|e| !public(e) || e.value().name() == "article")
+            {
+                return None;
+            }
+        }
+    }
+    let prefix = article.text.strip_suffix(&bio?)?;
+    let copy = copy?;
+    // A video template can contain a summary of an unrelated clip. Bind
+    // it to the active page object before displacing the selected prose.
+    if (date.is_none() && open_graph(root, "og:video:type").is_some())
+        || !head.next_siblings().any(|v| v.id() == copy.id())
+        || head
+            .next_siblings()
+            .take_while(|v| v.id() != copy.id())
+            .filter_map(ElementRef::wrap)
+            .any(|n| heading_tag(n.value().name()) || n.attr("role") == Some("heading"))
+    {
+        return None;
+    }
+    let mut paragraphs = Vec::new();
+    let mut separated = true;
+    for n in copy.children() {
+        if let Some(e) = ElementRef::wrap(n) {
+            if e.value().name() != "br" || !public(e) {
+                return None;
+            }
+            separated = true;
+        } else if let Some(t) = n.value().as_text() {
+            let line = normalize(t);
+            if line.is_empty() {
+                continue;
+            }
+            if !separated
+                || paragraphs.len() >= 16
+                || line.chars().nth(39).is_none()
+                || line.ends_with("...")
+                || line.ends_with('…')
+                || line.to_ascii_lowercase().starts_with("subscribe ")
+                || paragraphs.contains(&line)
+            {
+                return None;
+            }
+            paragraphs.push(line);
+            separated = false;
+        }
+    }
+    if paragraphs.len() < 2 {
+        return None;
+    }
+    // Some templates continue the description in ordinary paragraphs.
+    // Only take adjacent plain text before the divider or the byline.
+    for node in copy
+        .next_siblings()
+        .filter_map(ElementRef::wrap)
+        .take_while(|n| n.value().name() == "p")
+    {
+        if paragraphs.len() >= 16
+            || !public(node)
+            || node.child_elements().next().is_some()
+            || hidden(node, true, &HashSet::new(), false, false)
+        {
+            return None;
+        }
+        let line = normalize(&node.text().collect::<String>());
+        if line.chars().nth(39).is_none()
+            || line.ends_with('…')
+            || line.ends_with("...")
+            || paragraphs.contains(&line)
+        {
+            return None;
+        }
+        paragraphs.push(line);
+    }
+    let body = paragraphs.join("\n\n");
+    // A selection can already contain the report plus a writer profile.
+    // Preserve the selection if it contains anything else.
+    if !prefix.is_empty() && (!prefix.ends_with("\n\n") || normalize(prefix) != normalize(&body)) {
+        return None;
+    }
+    Some((body, date))
+}
+
+fn story_path(url: &url::Url) -> &str {
+    url.path().strip_suffix('/').unwrap_or(url.path())
+}
+
+pub(super) fn conflicts(node: ElementRef, url: &str) -> bool {
+    hidden_control(node)
+        || blocked_panel(node)
+        || restricted_region(node)
+        || node.attr("data-article-id").is_some()
+        || node.attr("data-restricted").is_some()
+        || matches!(
+            node.attr("role"),
+            Some("complementary" | "navigation" | "dialog" | "menu" | "link")
+        )
+        || embedded::conflicting_labels(node, url)
+}
+
+// Relative fragments and empty links are not evidence of ownership.
+fn linked_destination(request: &url::Url, link: ElementRef) -> Option<url::Url> {
+    let href = link.attr("href")?.trim();
+    if !href.starts_with('/') && !href.starts_with("https://") && !href.starts_with("http://") {
+        return None;
+    }
+    let to = request.join(href).ok()?;
+    (to.origin() == request.origin() && to.username().is_empty() && to.password().is_none())
+        .then_some(to)
+}
+
+// Some permalinks serve a section template. Confirm the selected text
+// belongs to a different, visibly linked story before replacing it.
+fn identifies_other_story(
+    root: ElementRef,
+    request: &url::Url,
+    heading: ElementRef,
+    title: &str,
+    selected: &str,
+) -> bool {
+    let empty = HashSet::new();
+    let mut found = None;
+    let mut names = Vec::new();
+    let already_selected = selected.contains("\n\n");
+    for e in root.descendent_elements() {
+        if has_itemprop(e, "articleBody") || embedded::structured_script(e) {
+            return false;
+        }
+        if matches!(e.value().name(), "title" | "h1") {
+            names.push(visible_heading(e, &empty));
+        }
+        match e.value().name() {
+            "base" if e.attr("href").is_some() => return false,
+            "meta" => {
+                for key in ["property", "name"].iter().filter_map(|k| e.attr(k)) {
+                    let expected = match key.to_ascii_lowercase().as_str() {
+                        "og:title" | "twitter:title" | "title" => title,
+                        "og:url" => request.as_str(),
+                        "og:description" | "twitter:description" | "description"
+                            if e.attr("content").is_some_and(|s| s.trim() == selected) =>
+                        {
+                            return false
+                        }
+                        _ => continue,
+                    };
+                    if e.attr("content").map(str::trim) != Some(expected) {
+                        return false;
+                    }
+                }
+            }
+            tag if e != heading && (tag == "h1" || heading_tag(tag)) => {
+                let mut links = e.descendent_elements().filter(|a| a.value().name() == "a");
+                let Some(link) = links.next() else { continue };
+                if links.next().is_some() {
+                    return false;
+                }
+                let Some(to) = linked_destination(request, link) else {
+                    continue;
+                };
+                if story_path(&to) == story_path(request) {
+                    return false;
+                }
+                let Some(line) = next_element(e) else {
+                    continue;
+                };
+                if !matches!(line.value().name(), "p" | "span")
+                    || !already_selected && visible_heading(line, &empty) != selected
+                {
+                    continue;
+                }
+                let label = visible_heading(link, &empty);
+                let path = story_path(&to);
+                let requested = story_path(request);
+                if found.is_some()
+                    || label.is_empty()
+                    || label == title
+                    || label != visible_heading(e, &empty)
+                    || to.fragment().is_some()
+                    || requested
+                        .strip_prefix(path)
+                        .is_some_and(|s| s.starts_with('/'))
+                    || path
+                        .strip_prefix(requested)
+                        .is_some_and(|s| s.starts_with('/'))
+                    || link
+                        .descendent_elements()
+                        .chain(line.descendent_elements())
+                        .any(|n| conflicts(n, to.as_str()) || hidden(n, true, &empty, false, false))
+                    || !e
+                        .ancestors()
+                        .filter_map(ElementRef::wrap)
+                        .any(|a| a.value().name() == "article")
+                    || std::iter::once(e)
+                        .chain(e.ancestors().filter_map(ElementRef::wrap))
+                        .any(|n| hidden(n, true, &empty, false, false) || conflicts(n, to.as_str()))
+                {
+                    return false;
+                }
+                found = Some(label);
+            }
+            _ => {}
+        }
+    }
+    found.is_some_and(|other| !names.iter().any(|name| name.contains(&other)))
+}
+
+pub(super) fn linked_report(
+    doc: &Html,
+    url: &str,
+    article: &Article,
+) -> Option<(String, String, Option<String>)> {
+    let root = doc.root_element();
+    let story = root
+        .descendent_elements()
+        .find(|e| e.value().name() == "article")?;
+    let header = story
+        .child_elements()
+        .next()
+        .filter(|e| e.value().name() == "header")?;
+    let heading = header.child_elements().next()?;
+    let anchor = heading
+        .child_elements()
+        .next()
+        .filter(|e| e.value().name() == "a")?;
+    let request = url::Url::parse(url).ok()?;
+    let to = linked_destination(&request, anchor)?;
+    if !matches!(request.scheme(), "http" | "https")
+        || !request.username().is_empty()
+        || request.password().is_some()
+        || request.path() == "/"
+        || request.fragment().is_some()
+        || to.fragment().is_some()
+        || story_path(&to) != story_path(&request)
+        || to.query() != request.query()
+        || !(heading_tag(heading.value().name()) || heading.value().name() == "h1")
+        || embedded::conflicting_url(root, url)
+    {
+        return None;
+    }
+    let empty = HashSet::new();
+    let blocked = |e: ElementRef| {
+        conflicts(e, url)
+            || hidden(e, true, &empty, false, false)
+            || noneditorial_detail(e)
+            || e.value().name() == "a"
+    };
+    let headline = visible_heading(anchor, &empty);
+    if headline.chars().nth(11).is_none()
+        || visible_heading(heading, &empty) != headline
+        || conflicts(anchor, url)
+        || anchor.ancestors().filter_map(ElementRef::wrap).any(blocked)
+        || anchor.descendent_elements().skip(1).any(blocked)
+        || !identifies_other_story(root, &request, heading, &headline, &article.text)
+    {
+        return None;
+    }
+
+    // Only copy direct prose or an opening quote. Nested stories, missing
+    // paragraphs, and two versions of one report are all ambiguous.
+    let mut lines = Vec::new();
+    let mut stamp = None;
+    for node in story.descendent_elements().skip(1) {
+        let parent = node.parent().and_then(ElementRef::wrap)?;
+        let direct = parent == story
+            || (parent.value().name() == "blockquote" && parent.parent() == Some(*story));
+        match node.value().name() {
+            "article" => return None,
+            "div" | "section" | "span" | "strong"
+                if direct && !visible_heading(node, &empty).is_empty() =>
+            {
+                return None
+            }
+            "p" => {
+                let line = visible_heading(node, &empty);
+                if line.is_empty() {
+                    continue;
+                }
+                if !direct
+                    || blocked(parent)
+                    || node.descendent_elements().any(blocked)
+                    || line.contains("...")
+                    || line.contains('…')
+                    || line.to_lowercase().contains("noticia completa")
+                    || (!article.text.contains("\n\n")
+                        && (article.text.contains(&line) || line.contains(&article.text)))
+                {
+                    return None;
+                }
+                lines.push(line);
+            }
+            "footer"
+                if direct
+                    && node.child_elements().next().is_none()
+                    && !blocked(parent)
+                    && !conflicts(node, url)
+                    && node.value().attrs().all(|(key, value)| {
+                        key == "style" || (key == "class" && value == "published")
+                    }) =>
+            {
+                if let Some(date) = date::spanish_stamp(&visible_heading(node, &empty)) {
+                    if stamp.replace(date).is_some() {
+                        return None;
+                    }
+                }
+            }
+            tag if (tag == "h1" || heading_tag(tag)) && node != heading => return None,
+            _ => {}
+        }
+    }
+    let body = lines.join("\n\n");
+    if article.text.contains('\n') && article.text != body {
+        return None;
+    }
+    body.chars().nth(59)?;
+    let name = title_key(&headline);
+    let report = title_key(&body);
+    if !name
+        .split_whitespace()
+        .any(|word| word.chars().nth(4).is_some() && report.contains(word))
+    {
+        return None;
+    }
+    Some((headline, body, stamp))
+}
+
 // A permalink to a feed entry can pin its report above a much longer,
 // unrelated story. Require agreement between URL, metadata and visible post.
 pub(super) fn pinned(doc: &Html, html: &str, url: &str, title: &str) -> Option<String> {
