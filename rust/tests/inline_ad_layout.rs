@@ -30,3 +30,31 @@ fn unrelated_or_separately_flagged_placement_stays_excluded() {
         assert!(!parse(&page(class, summary), "ja").text.contains(DETAIL));
     }
 }
+
+#[test]
+fn a_center_column_between_ad_slots_keeps_its_reporting() {
+    let page = format!(
+        "<article><div class='press-pre-ad-layout press-post-article-grid'>
+        <aside class='press-after-ad-left'><p>{AD}</p></aside>
+        <div class='press-pre-ad-center'><div class='press-article-inner'>
+          <div class='press-article-body'><p>{LEAD}</p>
+          <div class='ad'><p>{AD}</p></div><p>{DETAIL}</p></div>
+        </div></div>
+        <div class='press-side-ad'><p>{AD}</p></div>
+        </div></article>"
+    );
+    let text = parse(&page, "ja").text;
+    assert!(text.contains(LEAD) && text.contains(DETAIL), "{text}");
+    assert!(!text.contains(AD));
+    for bad in [
+        page.replace("press-pre-ad-center", "press-pre-ad-center promo"),
+        page.replace("press-pre-ad-layout", "press-pre-ad-layout ad"),
+        page.replace("press-article-body", "press-ad-body"),
+        page.replace("press-post-article-grid", "press-banner-grid"),
+        page.replace("press-article-inner", "other-article-inner"),
+        page.replace("<article>", "<main>")
+            .replace("</article>", "</main>"),
+    ] {
+        assert!(!parse(&bad, "ja").text.contains(DETAIL));
+    }
+}
