@@ -2817,6 +2817,24 @@ fn hidden_except_svg(
     // A page-level subscription flag can surround the public lead, too.
     // Filter individual paid blocks and ad slots before scoring.
     if attrs.ad_slot
+        // Only a legal or consent dialog is safe to discard solely from
+        // its modal identifier. Some readers display a story in a modal.
+        || (tag == "div"
+            && attrs.class.is_some_and(|s| s.contains("remodal"))
+            && named(e, "remodal")
+            && data_attr(e, "data-remodal-id").is_some_and(|name| {
+                name.split(['-', '_']).any(|word| matches!(word,
+                    "terms" | "policy" | "policies" | "consent" | "privacy" | "legal"
+                    | "politicas" | "privacidad" | "cookies"))
+            })
+            && e.attr("aria-hidden") != Some("false")
+            && e.attr("data-state") != Some("open")
+            && attrs.style.is_none()
+            && !named(e, "is-opened")
+            && !e
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .any(|c| matches!(c.value().name(), "article" | "main") || article_body(c)))
         || body_placement::slot(e)
         || ad_blocks::supplement(e, attrs.class)
         || restricted_newsletter_section(e, &attrs)
@@ -3677,6 +3695,21 @@ fn unrelated_detail(n: ElementRef) -> bool {
 // A completed stream segment can carry the hidden attribute. Apply
 // content exclusions independently of that layout decision.
 fn noneditorial_detail(n: ElementRef) -> bool {
+    matches!(
+        n.value().name(),
+        "aside"
+            | "nav"
+            | "footer"
+            | "script"
+            | "style"
+            | "form"
+            | "button"
+            | "template"
+            | "noscript"
+    ) || noneditorial_attributes(n)
+}
+
+fn noneditorial_attributes(n: ElementRef) -> bool {
     n.attr("data-ad-slot").is_some()
         || n.attr("inert").is_some()
         || [
@@ -3691,18 +3724,6 @@ fn noneditorial_detail(n: ElementRef) -> bool {
             n.attr(key)
                 .is_some_and(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
         })
-        || matches!(
-            n.value().name(),
-            "aside"
-                | "nav"
-                | "footer"
-                | "script"
-                | "style"
-                | "form"
-                | "button"
-                | "template"
-                | "noscript"
-        )
         || id_or_class(n)
             .flat_map(str::split_ascii_whitespace)
             .any(|c| {
@@ -5943,12 +5964,96 @@ fn chronological_columns(
     (blocks.len() >= 3 && blocks.contains(&winner.id()) && prose >= 2).then_some(blocks)
 }
 
+// Extra reporting must be clearly public, including its enclosing region.
+fn restricted_region(e: ElementRef) -> bool {
+    static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[-_\s])(?:restricted|paid|paywall(?:ed)?|lock(?:ed)?|(?:subscriber|subscription|member)s?[-_](?:only|required))(?:$|[-_\s])").unwrap()
+    });
+    access_marker(e)
+        || id_or_class(e).any(|s| RESTRICTED.is_match(s) || ACCESS.is_match(s))
+        || e.value().attrs().any(|(key, value)| {
+            key.starts_with("data-")
+                && ACCESS.is_match(key)
+                && value.trim() != "0"
+                && !value.trim().eq_ignore_ascii_case("false")
+        })
+}
+
+// Match two prose columns without treating all their siblings as part of
+// the article. Only passages which already passed visibility checks qualify.
+fn paired_column(winner: ElementRef, completed: &HashSet<&str>) -> Option<NodeId> {
+    let parent = winner.parent().and_then(ElementRef::wrap)?;
+    // A public opening, an in-page expand control and the selected copy.
+    // Only the opening can be added here. Never open a collapsed panel.
+    let partner = if named(winner, "hidden-content") && named(parent, "article-content") {
+        let mut before = winner.prev_siblings().filter_map(ElementRef::wrap);
+        let control = before.next()?;
+        let lead = before.next()?;
+        if !named(lead, "display-content") {
+            return None;
+        }
+        let mut expands = false;
+        for e in control.descendants().filter_map(ElementRef::wrap) {
+            let tag = e.value().name();
+            if unrelated_detail(e)
+                || restricted_region(e)
+                || matches!(tag, "h1" | "article" | "p")
+                || e.attr("role") == Some("heading")
+                || heading_tag(tag)
+                || e.attr("disabled").is_some()
+                || e.attr("aria-disabled") == Some("true")
+                || ["onclick", "data-href", "data-url"]
+                    .iter()
+                    .any(|key| e.attr(key).is_some())
+                || ["data-target", "data-bs-target"].iter().any(|key| {
+                    e.attr(key).is_some_and(|v| {
+                        winner.attr("id") != v.strip_prefix('#') || !v.starts_with('#')
+                    })
+                })
+                || e.attr("aria-controls")
+                    .is_some_and(|v| winner.attr("id") != Some(v))
+                || e.attr("href")
+                    .is_some_and(|s| !matches!(s, "" | "#" | "javascript:;"))
+            {
+                return None;
+            }
+            expands |= named(e, "look-all") || named(e, "show-more") || named(e, "read-more");
+        }
+        expands.then_some(lead)?
+    } else {
+        stream::continuation(winner, completed)?
+    };
+    for key in ["data-article-id", "itemid", "data-page-url", "data-url"] {
+        if winner.attr(key) != partner.attr(key) {
+            return None;
+        }
+    }
+    for part in [winner, partner] {
+        if part.value().name() != "div"
+            || !part.child_elements().all(|c| c.value().name() == "p")
+            || part.child_elements().nth(1).is_none()
+            || part
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .any(|n| unrelated_detail(n) || restricted_region(n))
+            || part
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|n| restricted_region(n) || noneditorial_detail(n))
+        {
+            return None;
+        }
+    }
+    Some(partner.id())
+}
+
 fn select_body(
     mut passages: Vec<Passage>,
     doc: &Html,
     retry: bool,
     heading: Option<&str>,
     preferred: Option<NodeId>,
+    completed: &HashSet<&str>,
 ) -> String {
     // A list of clipped stories can collectively outscore a full article.
     // Require a separate linked heading in the same list item.
@@ -6469,7 +6574,36 @@ fn select_body(
         earlier_sections.extend(columns.into_iter().map(|id| (id, 1)));
     }
     let rich_group = rich_section(id);
+    let paired = if article.is_some() && body.is_none() {
+        element(id).and_then(|e| paired_column(e, completed))
+    } else {
+        None
+    };
+    // Some expanded panels repeat their preview verbatim. Do not import
+    // a paragraph if the selected column already supplies it.
+    let continuation = paired.map(|group| {
+        let selected_text: HashSet<_> = passages
+            .iter()
+            .filter(|p| p.groups.first() == Some(&id))
+            .map(|p| p.text.as_str())
+            .collect();
+        passages
+            .iter()
+            .filter(|p| {
+                p.groups.first() == Some(&group)
+                    && p.article == article
+                    && p.body.is_none()
+                    && p.paragraph
+                    && (p.unlinked || p.score > 0 && p.sentence)
+                    && !selected_text.contains(p.text.as_str())
+            })
+            .map(|p| p.id)
+            .collect::<HashSet<_>>()
+    });
     let belongs = |p: &Passage| {
+        if continuation.as_ref().is_some_and(|set| set.contains(&p.id)) {
+            return true;
+        }
         if rich_group.is_some()
             && p.paragraph
             && p.unlinked
@@ -8290,7 +8424,11 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     }
     let may_stream = article.text.chars().nth(700).is_none() && markers.react_stream;
     let locked = (article.text.is_empty() || may_stream) && *recovery_blocked;
-    if article.text.is_empty() && !locked && markers.video_object && !*embedded_blocked {
+    if markers.video_object
+        && (article.text.is_empty() || video_synopsis::publication_only(&article.text))
+        && !*recovery_blocked
+        && !*embedded_blocked
+    {
         if let Some(text) = video_synopsis::extract(&doc, url) {
             article.text = text;
         }
@@ -10102,6 +10240,7 @@ fn denied_access(value: &str) -> bool {
             | "restricted"
             | "members"
             | "subscriber-only"
+            | "subscription-only"
             | "members-only"
             | "private"
     )
@@ -10139,6 +10278,10 @@ fn recovery_locked(doc: &Html, html: &str) -> bool {
 }
 
 fn visible_heading(e: ElementRef, segments: &HashSet<&str>) -> String {
+    filtered_text(e, |child| hidden(child, true, segments, false, false))
+}
+
+fn filtered_text(e: ElementRef, excluded: impl Fn(ElementRef) -> bool) -> String {
     let mut text = String::new();
     let mut skip = None;
     for edge in e.traverse() {
@@ -10147,10 +10290,7 @@ fn visible_heading(e: ElementRef, segments: &HashSet<&str>) -> String {
             Edge::Open(n) if skip.is_none() => {
                 if let Some(t) = n.value().as_text() {
                     text.push_str(t);
-                } else if n.id() != e.id()
-                    && ElementRef::wrap(n)
-                        .is_some_and(|child| hidden(child, true, segments, false, false))
-                {
+                } else if n.id() != e.id() && ElementRef::wrap(n).is_some_and(&excluded) {
                     skip = Some(n.id());
                 }
             }
@@ -12335,6 +12475,7 @@ fn parse_document(
                 retry,
                 (article_page && !h1.is_empty()).then_some(&h1),
                 preferred,
+                segments,
             )
         });
     decks::answers(&questions, &mut text, segments);
