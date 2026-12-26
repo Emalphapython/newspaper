@@ -2,6 +2,107 @@
 // corroboration of the headline and the opening before changing the winner.
 use super::*;
 
+// A second article loaded on scroll can have no headline of its own. Its
+// length is a poor signal when the page title identifies another article.
+pub(super) fn page_article<'a>(
+    rows: &[Passage],
+    doc: &Html,
+    headings: &[ElementRef],
+    title: &'a str,
+    segments: &HashSet<&str>,
+    url: &str,
+) -> Option<(NodeId, &'a str)> {
+    if !(1..=64).contains(&headings.len()) || title.is_empty() {
+        return None;
+    }
+    let mut articles = rows
+        .iter()
+        .filter(|p| p.score > 0)
+        .filter_map(|p| p.article);
+    let first = articles.next()?;
+    if !articles.any(|id| id != first) {
+        return None;
+    }
+    let name = title.split(" | ").next()?;
+    name.chars().nth(11)?;
+    let mut matches = headings
+        .iter()
+        .filter(|h| visible_heading(**h, segments) == name);
+    let h = *matches.next()?;
+    if matches.next().is_some()
+        || h.descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|e| e.value().name() == "a")
+    {
+        return None;
+    }
+    let mut owner = None;
+    for e in h.ancestors().take(16).filter_map(ElementRef::wrap) {
+        match e.value().name() {
+            "article" if owner.is_none() => owner = Some(e),
+            "article" | "aside" | "nav" | "a" | "footer" => return None,
+            _ => {}
+        }
+    }
+    let adjacent = owner.is_none();
+    let owner = owner.or_else(|| next_element(h).filter(|e| e.value().name() == "article"))?;
+    if ["itemid", "data-page-url"]
+        .iter()
+        .filter_map(|attr| owner.attr(attr))
+        .any(|value| value != url)
+        || !url.is_empty() && embedded::conflicting_url(doc.root_element(), url)
+    {
+        return None;
+    }
+    let mut prose = rows.iter().filter(|p| {
+        p.article == Some(owner.id())
+            && p.score > 0
+            && p.unlinked
+            && p.paragraph
+            && p.text.chars().nth(39).is_some()
+            && !p.text.ends_with("...")
+            && !p.text.ends_with('…')
+    });
+    let lead = prose.next()?;
+    let second = prose.find(|p| p.text != lead.text)?;
+    // A free-standing headline might introduce an index. Require its
+    // immediately following article to open with the published description.
+    if adjacent
+        && (open_graph(doc.root_element(), "og:description") != Some(lead.text.as_str())
+            || owner
+                .descendants()
+                .take_while(|n| n.id() != lead.id)
+                .filter_map(ElementRef::wrap)
+                .any(|e| {
+                    matches!(e.value().name(), "h1" | "p" | "a") || heading_tag(e.value().name())
+                }))
+    {
+        return None;
+    }
+    if doc
+        .root_element()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .any(|e| {
+            e.value().name() == "meta"
+                && (e.attr("property") == Some("og:title") || e.attr("name") == Some("og:title"))
+                && e.attr("content")
+                    .is_some_and(|s| s.trim().split(" | ").next() != Some(name))
+        })
+    {
+        return None;
+    }
+    // A longer copy of the same story can share its opening with a preview.
+    if rows.iter().any(|p| {
+        p.article.is_some()
+            && p.article != Some(owner.id())
+            && (p.text.starts_with(&lead.text) || p.text.starts_with(&second.text))
+    }) {
+        return None;
+    }
+    Some((owner.id(), name))
+}
+
 pub(super) fn recover(
     doc: &Html,
     html: &str,

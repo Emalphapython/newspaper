@@ -5948,6 +5948,7 @@ fn select_body(
     doc: &Html,
     retry: bool,
     heading: Option<&str>,
+    preferred: Option<NodeId>,
 ) -> String {
     // A list of clipped stories can collectively outscore a full article.
     // Require a separate linked heading in the same list item.
@@ -5982,6 +5983,11 @@ fn select_body(
     let mut winner = None;
     let mut high = 0;
     for (index, p) in passages.iter().enumerate().filter(|(_, p)| p.score > 0) {
+        // Other articles must not win on size alone. Keep their passages
+        // available for verified continuations inside the selected report.
+        if preferred.is_some() && p.article.is_some() && p.article != preferred {
+            continue;
+        }
         // A clipped teaser can narrowly outscore the full text in a deeper
         // wrapper. Require a substantial common prefix in the same article.
         if p.article.is_some() && (p.text.ends_with("...") || p.text.ends_with('…')) {
@@ -12309,6 +12315,16 @@ fn parse_document(
         }
     }
     competing_panels::filter(&mut passages, doc);
+    let preferred = if update_count < 3 {
+        story_focus::page_article(&passages, doc, &headings, &title, segments, url).map(
+            |(owner, headline)| {
+                h1 = headline.to_owned();
+                owner
+            },
+        )
+    } else {
+        None
+    };
     let mut text = (update_count >= 3)
         .then(|| competing_panels::updates(&passages, doc, url))
         .flatten()
@@ -12318,6 +12334,7 @@ fn parse_document(
                 doc,
                 retry,
                 (article_page && !h1.is_empty()).then_some(&h1),
+                preferred,
             )
         });
     decks::answers(&questions, &mut text, segments);
