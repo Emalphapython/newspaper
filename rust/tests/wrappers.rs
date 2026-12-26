@@ -1,6 +1,92 @@
 use emalpha_newspaper::parse;
 
 #[test]
+fn ad_columns_around_the_page_do_not_hide_verified_reporting() {
+    let title = "Parliament adopts the national water strategy";
+    let first = "The new strategy will protect the water supply of the coastal region for the next thirty years, the minister said.";
+    let second = "The first regional projects are due to begin in March with support from the national development fund.";
+    let third = "The council approved a budget of 12 million dollars to fund the repairs and voted to conduct a review in July.";
+    let page = format!(
+        r#"<meta property="og:title" content="{title}"><meta property="og:description" content="{first}">
+        <main><div class="container vertical-ad-con"><div class="row"><h1>{title}</h1>
+        <div class="article-body"><p>{first}</p><div class="ad-slot"><p>Apply for a discount today.</p></div>
+        <p>{second}</p><p>{third}</p></div></div></div></main>"#
+    );
+    let body = format!("{first}\n\n{second}\n\n{third}");
+    for layout in ["vertical-ad-con", "horizontal-ad-container"] {
+        let report = page.replace("vertical-ad-con", layout);
+        assert_eq!(parse(&report, "en").text, body);
+        let unrelated =
+            "The new government announced the election results at a separate event in the capital.";
+        for fragment in [
+            format!("<p data-private='true'>{unrelated}</p>"),
+            format!("<p><strong data-status='draft'>{unrelated}</strong></p>"),
+            format!("<section><h2>More news</h2><p>{unrelated}</p></section>"),
+            format!("<p itemid='https://news.example/other'>{unrelated}</p>"),
+        ] {
+            let injected = report.replace(&format!("<p>{third}"), &format!("{fragment}<p>{third}"));
+            assert_eq!(parse(&injected, "en").text, body);
+        }
+        for flag in [
+            r#""requiresLogin":true"#,
+            r#""isPublished":false"#,
+            r#""isDraft":true"#,
+            r#""isRestricted":true"#,
+            r#""isDeleted":true"#,
+            r#""isPublic":false"#,
+            r#""deletedAt":"2026-07-01""#,
+            r#""hasPart":[{"isRestricted":true}]"#,
+            r#""mainEntity":{"isRestricted":true}"#,
+        ] {
+            for data in [
+                format!(r#"{{"@type":"NewsArticle","headline":"{title}",{flag}}}"#),
+                format!(r#"{{{flag},"@graph":[{{"@type":"NewsArticle"}}]}}"#),
+                format!(r#"[{{"@graph":[{{"@type":"NewsArticle",{flag}}}]}}]"#),
+            ] {
+                let flagged =
+                    format!(r#"<script type="application/ld+json">{data}</script>{report}"#);
+                assert!(parse(&flagged, "en").text.is_empty(), "{data}");
+            }
+        }
+        let public = format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","isPublic":true,"isRestricted":false,"deletedAt":null}}</script>{report}"#
+        );
+        assert_eq!(parse(&public, "en").text, body);
+        // A page-level membership label can coexist with a visible story.
+        // The label never authorizes a hidden or explicitly gated region.
+        let labeled = format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","isMembersOnly":true}}</script>{report}"#
+        );
+        assert_eq!(parse(&labeled, "en").text, body);
+        for other in [
+            labeled.replace("class=\"article-body\"", "class=\"article-body\" hidden"),
+            labeled.replace(
+                "class=\"article-body\"",
+                "class=\"article-body\" data-access='members-only'",
+            ),
+            public.replace("<script ", "<script data-private='true' "),
+            report.replace("<main><div ", "<main><div id='ads' "),
+            report.replace("<main><div ", "<main><div data-article-id='other' "),
+            report
+                .replace("<main>", "<aside>")
+                .replace("</main>", "</aside>"),
+            report.replace("<h1>", "<h1>Other story "),
+            report.replace(
+                "class=\"article-body\"",
+                "class=\"article-body\" data-paid=\"true\"",
+            ),
+            report.replace("class=\"row\"", "class=\"row\" hidden"),
+            report.replace("class=\"row\"", "class=\"row sponsored\""),
+            report.replace("class=\"row\"", "class=\"row\" data-private=\"true\""),
+            report.replace("class=\"container ", "class=\"container ad-slot "),
+            report.replace(&format!("<p>{first}"), "<p>A different opening"),
+        ] {
+            assert!(!parse(&other, "en").text.contains(second), "{other}");
+        }
+    }
+}
+
+#[test]
 fn sharing_disabled_on_content_wrapper() {
     let html = r#"<div class="entry-content no-share">
         <p>The farmers harvested the last of the apples today.</p>

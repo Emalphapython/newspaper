@@ -1,6 +1,36 @@
 use emalpha_newspaper::parse;
 
 #[test]
+fn viewport_height_reserving_space_for_an_ad_is_not_an_ad_slot() {
+    let first =
+        "El Consejo Regional aprobó la ordenanza que crea la comisión territorial de la región.";
+    let last = "La comisión deberá presentar su informe antes del próximo año y publicarlo en el portal del Gobierno.";
+    let full = format!("{first}\n\n{last}");
+    for height in [
+        "min-h-[calc(100dvh-var(--ad-anchor-h,0px))]",
+        "md:min-h-[calc(100vh-var(--footer-height))]",
+    ] {
+        let page = format!(
+            r#"<div class="flex {height} flex-col"><main><div role="tabpanel" data-state="active">
+            <div class="story"><h1>Acuerdo regional</h1><p>{first}</p>
+            <div class="ad-slot"><p>Contáctenos para anunciarse en esta página.</p></div>
+            <p>{last}</p></div></div></main></div>"#
+        );
+        assert_eq!(parse(&page, "es").text, full);
+        for bad in [
+            page.replace(height, &format!("promo {height}")),
+            page.replace(height, &format!("ad-slot {height}")),
+            page.replace(height, &format!("{height} related")),
+            page.replace("class=\"flex ", "hidden class=\"flex "),
+            page.replace("class=\"story\"", "class=\"story\" data-paid=\"true\""),
+            page.replace("class=\"story\"", "class=\"story\" hidden"),
+        ] {
+            assert!(!parse(&bad, "es").text.contains(first), "{bad}");
+        }
+    }
+}
+
+#[test]
 fn wordpress_taxonomy_is_distinct_from_reader_comments() {
     let story = "The local council discussed the proposal at its regular meeting.";
     for (tag, classes, body) in [

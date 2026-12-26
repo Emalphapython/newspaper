@@ -1,8 +1,101 @@
-use emalpha_newspaper::parse;
+use emalpha_newspaper::{parse, parse_with_url};
 
 const LEAD: &str =
     "The new project will help residents in the community make payments at the local branch.";
 const PITCH: &str = "Members of our club have access to a range of features including courses, special events and early access.";
+
+#[test]
+fn named_subheading_belongs_to_the_visible_preview() {
+    let url = "https://news.example/banking";
+    let title = "Bank announces branch expansion plan";
+    let detail = "The bank expects to open 36 branches in small towns by the end of the year.";
+    let page = format!(
+        r#"<meta property="og:title" content="{title}"><meta property="og:url" content="{url}/">
+        <link rel="canonical" href="{url}/">
+        <body class="story premium"><main><header>
+        <h1 itemprop="name">{title}</h1><h2 itemprop="name">{detail}</h2>
+        </header><div><div><div><p id="first-element">{LEAD}</p>
+        <div class="paywall" style="visibility:hidden"><p>{PITCH}</p></div>
+        </div></div></div></main></body>"#
+    );
+    let result = |s: &str| parse_with_url(s, url, "en").text;
+    assert_eq!(result(&page), format!("{detail}\n\n{LEAD}"));
+    let shallow = page
+        .replace("<div><div><div>", "<div>")
+        .replace("</div></div></div>", "</div>");
+    assert_eq!(result(&shallow), format!("{detail}\n\n{LEAD}"));
+    assert_eq!(
+        result(&shallow.replace("<h2 ", "<h2 role='complementary' ")),
+        LEAD
+    );
+    for other in [
+        page.replace("<header>", "<header hidden>"),
+        page.replace("<h2 ", "<h2 data-paid='true' "),
+        page.replace("<h2 ", "<h2 class='related' "),
+        page.replace("<h2 ", "<h2 role='complementary' "),
+        page.replace("<h2 ", "<h2 data-ad-slot='x' "),
+        page.replace("<h2 ", "<h2 class='sponsored' "),
+        page.replace("<h2 ", "<h2 aria-hidden='true' "),
+        page.replace("<h2 ", "<h2 style='display:none' "),
+        page.replace("<h2 ", "<h2 data-access='premium' "),
+        page.replace("<h2 ", "<h2 class='locked' "),
+        page.replace("<h2 ", "<h2><a href='/other'>Other news</a></h2><h2 "),
+        page.replace(
+            "href=\"https://news.example/banking/",
+            "href=\"https://news.example/other/",
+        ),
+        page.replace("<main>", "<main><h1>Other story</h1>"),
+        page.replace("story premium", "story premium subscription-required"),
+        page.replace(
+            "</header>",
+            "</header><div class='story-divider'><a href='/next'>Next article</a></div>",
+        ),
+        page.replace(
+            "</header>",
+            "</header><section class='related'>Related stories</section>",
+        ),
+        page.replace("<header>", "<article><header>")
+            .replace("</header>", "</header></article><article>")
+            .replace("</main>", "</article></main>"),
+        page.replace("id=\"first-element\"", "class='excerpt'"),
+        page.replace("<h1 itemprop=\"name\">", "<h1 itemprop=\"name\">Revised "),
+    ] {
+        let text = result(&other);
+        assert!(
+            !text.contains(detail) && !text.contains(PITCH),
+            "{other} {text}"
+        );
+    }
+}
+
+#[test]
+fn a_complementary_heading_can_contain_the_facts_of_a_report() {
+    let facts = "The repairs were approved by a vote of four to three. The estimated cost is now twelve million dollars.";
+    let html = format!(
+        r#"<meta property="og:description" content="{facts}"><article>
+        <h1>Bridge repairs approved</h1><h2 role="complementary">{facts}</h2></article>"#
+    );
+    assert_eq!(parse(&html, "en").text, facts);
+}
+
+#[test]
+fn restricted_page_metadata_is_not_an_article_or_a_reason_to_stop_retries() {
+    let url = "https://news.example/banking";
+    let title = "Bank announces branch expansion plan";
+    let html = format!(
+        r#"<meta property="og:title" content="{title}"><meta property="og:url" content="{url}">
+        <meta property="og:description" content="{LEAD}"><meta name="description" content="{LEAD}">
+        <script type="application/ld+json">{{"@type":"NewsArticle","headline":"{title}",
+        "mainEntityOfPage":{{"@id":"{url}"}},"isAccessibleForFree":false,"description":"{LEAD}"}}</script>
+        <article><h1>{title}</h1><div class="paywall" hidden><p>{PITCH}</p></div></article>"#
+    );
+    let article = parse_with_url(&html, url, "en");
+    assert!(article.text.is_empty());
+    assert_eq!(
+        emalpha_newspaper::diagnose(&html, &article).status,
+        "blocked"
+    );
+}
 
 #[test]
 fn prefer_visible_preview_to_matching_subscription_offer() {

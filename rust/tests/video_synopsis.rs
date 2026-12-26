@@ -1,4 +1,135 @@
 use emalpha_newspaper::parse_with_url;
+
+const NESTED: &str = "https://example.org/multimedia/region/weather";
+const REPORT: &str = "La tormenta inundó tres barrios y obligó a cerrar dos escuelas de la ciudad.";
+fn nested_page() -> String {
+    format!(
+        r#"<link rel="canonical" href="{NESTED}">
+    <meta property="og:url" content="{NESTED}">
+    <meta property="og:title" content="Inundaciones en el sur">
+    <meta property="og:description" content="&lt;span&gt;{REPORT}&lt;/span&gt;
+    ">
+    <script type="application/ld+json">{{"@type":"VideoObject","name":"Inundaciones en el sur","description":"{REPORT}","uploadDate":"2025-08-14T12:05:00-05:00"}}</script>
+    <section><h1>Inundaciones en el sur</h1><div><p><span>{REPORT}</span></p></div></section>
+    <div><p>En este sitio utilizamos cookies para personalizar su experiencia y para medir el tráfico. Si continúa navegando, acepta el uso de estos servicios. Puede consultar nuestra política y obtener más información<a href="/politica-de-cookies"> aquí.</a></p><div><button>Entiendo</button></div></div>"#
+    )
+}
+
+#[test]
+fn verified_video_across_routes_beats_a_consent_prompt() {
+    let html = nested_page();
+    let parsed = parse_with_url(&html, NESTED, "es");
+    assert_eq!(parsed.text, REPORT);
+    assert_eq!(
+        parsed.publish_date.as_deref(),
+        Some("2025-08-14T12:05:00-05:00")
+    );
+    let plain = html
+        .replace("&lt;span&gt;", "")
+        .replace("&lt;/span&gt;", "");
+    assert_eq!(parse_with_url(&plain, NESTED, "es").text, REPORT);
+    let date = format!(
+        r#"<meta property="article:published_time" content="2025-08-15T08:55:00+02:00">{html}"#
+    );
+    assert_eq!(
+        parse_with_url(&date, NESTED, "es").publish_date.as_deref(),
+        Some("2025-08-15T08:55:00+02:00")
+    );
+}
+
+#[test]
+fn nested_video_needs_public_copy_and_one_identity() {
+    let html = nested_page();
+    for wrong in [
+        html.replace("<p><span>", "<p hidden><span>"),
+        html.replace("<span>", "<span data-paid='true'>"),
+        html.replace("<p><span>", "<p><span>Otra noticia. "),
+        html.replace("<div><p><span>", "<div class='related'><p><span>"),
+        html.replace("<script", "<template><script")
+            .replace("</script>", "</script></template>"),
+        html.replace("<h1>", "<h1>Otra "),
+        html.replace("href=\"https://example.org", "href=\"https://other.org"),
+        html.replace("\"name\":", "\"isDraft\":true,\"name\":"),
+        html.replace(
+            "\"name\":",
+            "\"url\":\"https://example.org/elsewhere\",\"name\":",
+        ),
+        html.replace("2025-08-14", "2025-02-30"),
+        html.replace("&lt;span&gt;", "&lt;span hidden&gt;"),
+        format!(r#"<meta property="og:title" content="Different">{html}"#),
+    ] {
+        let result = parse_with_url(&wrong, NESTED, "es");
+        assert!(
+            result.text.is_empty(),
+            "unexpected {} for {wrong}",
+            result.text
+        );
+        assert!(result.publish_date.is_none());
+    }
+}
+
+#[test]
+fn a_policy_link_in_reporting_is_not_a_consent_prompt() {
+    let html = nested_page()
+        .replace("En este sitio utilizamos", "El tribunal prohibió el uso de")
+        .replace("<div><p>El tribunal", "<article><p>El tribunal")
+        .replace("</button></div></div>", "</button></div></article>");
+    assert!(parse_with_url(&html, NESTED, "es")
+        .text
+        .contains("El tribunal"));
+}
+
+#[test]
+fn a_judgment_with_a_cookie_link_cannot_be_replaced_by_a_clip() {
+    let html = nested_page()
+        .replace(
+            "En este sitio utilizamos",
+            "El tribunal multó a la empresa por el uso de",
+        )
+        .replace("/politica-de-cookies", "/sentencias/cookies");
+    let report = parse_with_url(&html, NESTED, "es");
+    assert!(report.text.starts_with("El tribunal multó"));
+    assert!(report.publish_date.is_none());
+}
+
+#[test]
+fn a_video_must_belong_to_the_active_story() {
+    let page = nested_page();
+    for html in [
+        page.replace("<script ", "<script data-private='true' "),
+        page.replace("\"name\":", "\"isRestricted\":true,\"name\":"),
+        page.replace("\"name\":", "\"deletedAt\":\"2026-01-01\",\"name\":"),
+        page.replace(
+            "\"name\":",
+            "\"mainEntityOfPage\":{\"@id\":\"https://example.org/elsewhere\"},\"name\":",
+        ),
+        page.replace("</h1>", "</h1></section><section>"),
+        page.replace("</h1>", "</h1><h2>Más vídeos</h2>"),
+        format!(
+            r#"<script type="Application/LD+JSON; charset=UTF-8">{{"@type":"NewsArticle","headline":"Otra noticia"}}</script>{page}"#
+        ),
+    ] {
+        let result = parse_with_url(&html, NESTED, "es");
+        assert!(result.text.is_empty(), "{html}");
+        assert!(result.publish_date.is_none());
+    }
+}
+
+#[test]
+fn dedicated_video_keeps_the_caption_despite_harmless_metadata_variation() {
+    let html = PAGE.replace(
+        "\"name\":",
+        &format!(r#""url":"{URL}/","uploadDate":"2025-02-30","name":"#),
+    );
+    let html = format!(
+        r#"<meta property="og:title" content="Weather update"><script type="application/ld+json">{{"@type":"Event","status":"scheduled"}}</script>{html}"#
+    );
+    let article = parse_with_url(&html, URL, "en");
+    assert_eq!(article.text, parse_with_url(PAGE, URL, "en").text);
+    assert!(article.dates.is_empty());
+    assert!(article.publish_date.is_none());
+}
+
 const URL: &str = "https://example.org/video/weather";
 const PAGE: &str = r#"<meta property="og:title" content="Weather update"><meta property="og:url" content="https://example.org/video/weather/"><meta property="og:description" content="The forecaster explains why the first rain ...">
 <h1>Weather update</h1>
