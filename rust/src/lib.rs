@@ -13,6 +13,7 @@ mod decks;
 pub use archive::archived_body;
 mod competing_panels;
 pub mod date;
+mod disclaimer;
 mod editorial_panels;
 mod embedded;
 mod fusion_story;
@@ -31,6 +32,7 @@ mod recovery;
 mod render_hint;
 pub use render_hint::{diagnose, should_render, RenderDecision};
 mod report_figures;
+mod report_outline;
 mod staged_article;
 mod story_focus;
 mod story_notes;
@@ -2898,7 +2900,8 @@ fn hidden_except_svg(
                                 .filter_map(ElementRef::wrap)
                                 .any(|a| a.value().name() == "a")
                     }))
-                    || (tag == "ol" && trailing_bibliography(e))
+                    || (tag == "ol" && (trailing_bibliography(e) || report_outline::outline(e)))
+                    || (tag == "div" && attrs.class.is_some_and(|class| class.contains("-panel")) && report_outline::directory_panel(e))
                     || (tag == "div"
                         && (named(e, "consentModule")
                             || named(e, "prompt-to-accept")
@@ -8850,6 +8853,9 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = text;
         }
     }
+    disclaimer::strip(&doc, &mut article.text, || {
+        *recovery_blocked || *embedded_blocked
+    });
     let challenge = matches!(
         article.title.as_str(),
         "Radware Block Page" | "Radware Captcha Page"
@@ -11189,6 +11195,27 @@ fn prose_body(
             .is_some_and(|p| p.attr("id") == Some("paragraph"))
     {
         return Some(parent.id);
+    }
+    // Page builders can wrap each rich-text block and photograph separately.
+    // Share the group key only among its editorial paragraph blocks.
+    if classes.contains("elem_paragraph") && named(e, "elem_paragraph") && named(e, "wzg") {
+        return e
+            .parent()
+            .and_then(ElementRef::wrap)
+            .filter(|w| named(*w, "pbNestedWrapper"))
+            .and_then(|w| w.parent())
+            .and_then(ElementRef::wrap)
+            .filter(|g| named(*g, "pbNested"))
+            // The group itself also scores unmarked siblings. Anchor on
+            // its first rich-text block to keep those scores separate.
+            .and_then(|g| {
+                g.child_elements()
+                    .take(8)
+                    .filter(|w| named(*w, "pbNestedWrapper"))
+                    .filter_map(|w| w.child_elements().next())
+                    .find(|b| named(*b, "elem_paragraph") && named(*b, "wzg"))
+            })
+            .map(|b| b.id());
     }
     // The section interleaves prose with unrelated article cards.
     if classes.contains("i-atom-text") && named(e, "i-atom-text") {
