@@ -49,3 +49,83 @@ pub(super) fn verified_body<'a>(
     }
     data["body"].as_str()
 }
+
+// Some published responses use bare text separated by line breaks. Require
+// an independently visible lead and several lines of prose. Do not upgrade
+// an outbound teaser, link list, or a widget to an article.
+pub(super) fn line_break_body(
+    doc: &Html,
+    props: &Value,
+    body: &str,
+    url: &str,
+    title: &str,
+) -> bool {
+    let data = &props["initialArticleResponse"];
+    // Only the dedicated story component, with no additional layout or access props.
+    if props.as_object().is_none_or(|obj| obj.len() != 2)
+        || !data["link"].is_null()
+        || !body.contains("<br")
+    {
+        return false;
+    }
+    // Do not use an unstructured response when a separate structured
+    // publication could identify a different article or restrict access.
+    if doc
+        .root_element()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .any(super::public_copy::structured_script)
+    {
+        return false;
+    }
+    let Some(lead) = super::public_copy::lead(doc, url, title, data) else {
+        return false;
+    };
+    let Some(h) = doc
+        .root_element()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .find(|e| e.value().name() == "h1")
+    else {
+        return false;
+    };
+    if h.ancestors()
+        .chain(h.descendants())
+        .filter_map(ElementRef::wrap)
+        .any(|e| e.value().name() == "template" || super::public_copy::conflicting_region(e, url))
+    {
+        return false;
+    }
+    let fragment = Html::parse_fragment(body);
+    if !fragment.errors.is_empty() {
+        return false;
+    }
+    let mut breaks = 0;
+    let mut lines = 0;
+    let mut prose = String::new();
+    for node in fragment.root_element().children() {
+        if let Some(text) = node.value().as_text() {
+            if !text.contains("://") && text.chars().filter(|c| c.is_alphabetic()).nth(15).is_some()
+            {
+                lines += 1;
+            }
+            prose.push_str(text);
+        } else if let Some(e) = ElementRef::wrap(node) {
+            match e.value().name() {
+                "br" if e.value().attrs().next().is_none() => breaks += 1,
+                "img"
+                    if prose.trim().is_empty()
+                        && e.value().attrs().all(|(attr, _)| {
+                            matches!(
+                                attr,
+                                "src" | "srcset" | "height" | "width" | "sizes" | "alt" | "loading"
+                            )
+                        }) => {}
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    breaks >= 2 && lines >= 3 && normalize(&prose).starts_with(&lead)
+}

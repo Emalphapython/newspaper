@@ -375,11 +375,20 @@ pub(crate) fn route_post(doc: &Html, url: &str) -> Option<(String, String)> {
 }
 
 mod linked_story;
+mod public_copy;
+pub(crate) use public_copy::conflicting_region;
+mod public_template;
+pub(crate) use public_template::template_text;
 
 // React Flight sends either inline HTML or a byte-counted T record, which
 // can span several script tags. Read only a unique published article bound
 // to both the current route parameter and the page headline.
-pub(crate) fn flight_article(doc: &Html, html: &str, url: &str) -> Option<String> {
+pub(crate) fn flight_article(
+    doc: &Html,
+    html: &str,
+    url: &str,
+    empty_body: bool,
+) -> Option<(String, Option<String>)> {
     if !(html.contains("articleInfo")
         || html.contains("n_details")
         || html.contains("initialArticleResponse"))
@@ -390,6 +399,7 @@ pub(crate) fn flight_article(doc: &Html, html: &str, url: &str) -> Option<String
     }
     let title = normalize(super::open_graph(doc.root_element(), "og:title")?);
     let mut wire = String::new();
+    let mut ambiguous = false;
     for e in doc
         .root_element()
         .descendants()
@@ -401,6 +411,7 @@ pub(crate) fn flight_article(doc: &Html, html: &str, url: &str) -> Option<String
             .next()
             .and_then(|s| s.trim().strip_prefix("self.__next_f.push([1,"))
         {
+            ambiguous |= public_copy::conflicting_region(e, url);
             wire.push_str(&serde_json::from_str::<String>(chunk.strip_suffix("])")?).ok()?);
         }
     }
@@ -411,6 +422,8 @@ pub(crate) fn flight_article(doc: &Html, html: &str, url: &str) -> Option<String
         return None;
     }
     let mut records = std::collections::HashMap::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut publication = None;
     let mut rest = wire.as_str();
     let mut story = None;
     while !rest.is_empty() {
@@ -429,6 +442,11 @@ pub(crate) fn flight_article(doc: &Html, html: &str, url: &str) -> Option<String
         if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
+        // A stream can reuse its ID for open/close frames. The ordinary
+        // data records identifying this article must be unambiguous.
+        if !row.starts_with("X\n") && !row.starts_with("C\n") && !ids.insert(id) {
+            ambiguous = true;
+        }
         if let Some(raw) = row.strip_prefix('T') {
             let (size, s) = raw.split_once(',')?;
             let (body, next) = s.split_at_checked(usize::from_str_radix(size, 16).ok()?)?;
@@ -440,35 +458,64 @@ pub(crate) fn flight_article(doc: &Html, html: &str, url: &str) -> Option<String
         }
         let (line, next) = row.split_once('\n')?;
         rest = next;
+        // Lowercase JSON literals are limited to true, false and null.
+        // Only ordinary JSON or typed Flight frames may corroborate bare text.
+        if line.as_bytes().first().is_none_or(u8::is_ascii_lowercase)
+            && !matches!(line, "null" | "true" | "false")
+        {
+            ambiguous = true;
+        }
         // Traverse component children only, never arbitrary recommendations.
         let linked = line.contains("initialArticleResponse");
         if (line.contains("newsData") && line.contains("n_details")) || linked {
             let root: serde_json::Value = serde_json::from_str(line).ok()?;
-            let mut pending = vec![&root];
-            while let Some(node) = pending.pop() {
+            let mut pending = vec![(&root, false)];
+            while let Some((node, wrapped)) = pending.pop() {
                 let Some(parts) = node.as_array() else {
                     continue;
                 };
                 if parts.first().and_then(|v| v.as_str()) != Some("$") {
-                    pending.extend(parts);
+                    pending.extend(parts.iter().map(|part| (part, wrapped)));
                     continue;
                 }
                 let props = &node[3];
                 if restricted_part(props) || (linked && unpublished_or_restricted(props)) {
                     return None;
                 }
-                pending.push(&props["children"]);
+                // Bare text must be reached through neutral component
+                // wrappers. An ancestor can carry its own access policy.
+                let panel = wrapped
+                    || props.as_object().is_some_and(|obj| {
+                        obj.keys()
+                            .any(|k| !matches!(k.as_str(), "children" | "fallback"))
+                    });
+                pending.push((&props["children"], panel));
                 if props.get("initialArticleResponse").is_some() {
                     let raw = linked_story::verified_body(doc, props, url, &title)?;
                     // Small stories can be inline instead of a separate Flight record.
                     let body = match raw.strip_prefix('$') {
                         Some(key) => *records.get(key)?,
-                        None if raw.trim_start().starts_with("<p>") => raw,
-                        None => return None,
+                        None => raw,
                     };
-                    if story.is_some() || !body.contains("<p>") || super::RESTRICTED.is_match(body)
+                    let paragraphs = body.contains("<p>")
+                        && (raw.starts_with('$') || raw.trim_start().starts_with("<p>"));
+
+                    if story.is_some()
+                        || super::RESTRICTED.is_match(body)
+                        || (!paragraphs
+                            && (!empty_body
+                                || wrapped
+                                || node[1].as_str().is_none_or(|s| !s.starts_with('$'))
+                                || !linked_story::line_break_body(doc, props, body, url, &title)))
                     {
                         return None;
+                    }
+                    if !paragraphs {
+                        publication = Some(
+                            props["initialArticleResponse"]["publishedAt"]
+                                .as_str()?
+                                .to_owned(),
+                        );
                     }
                     story = Some(body.to_owned());
                 }
@@ -547,7 +594,16 @@ pub(crate) fn flight_article(doc: &Html, html: &str, url: &str) -> Option<String
             story = Some(body.to_owned());
         }
     }
-    story
+    if publication.is_some()
+        && (ambiguous
+            || !html
+                .rsplit_once("self.__next_f.push([1,")?
+                .1
+                .contains("</script>"))
+    {
+        return None;
+    }
+    Some((story?, publication))
 }
 
 // Server-rendered components may supply the article as a JSON property.
@@ -664,13 +720,37 @@ pub(crate) fn microdata_body(doc: &Html, html: &str, title: &str, url: &str) -> 
 }
 
 pub(super) fn conflicting_url(root: ElementRef, url: &str) -> bool {
+    let base = std::cell::LazyCell::new(|| {
+        if root
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|e| e.value().name() == "base" && e.attr("href").is_some())
+        {
+            return None;
+        }
+        url::Url::parse(url).ok()
+    });
     // Multiple publishers repeat a canonical link. Every declaration
     // must identify the same page, even those outside the head.
     root.descendants()
         .filter_map(ElementRef::wrap)
         .any(|e| match e.value().name() {
             "meta" if e.attr("property") == Some("og:url") => e.attr("content") != Some(url),
-            "link" if e.attr("rel") == Some("canonical") => e.attr("href") != Some(url),
+            "link"
+                if e.attr("rel").is_some_and(|rels| {
+                    rels.split_ascii_whitespace()
+                        .any(|r| r.eq_ignore_ascii_case("canonical"))
+                }) =>
+            {
+                e.attr("href").is_none_or(|href| {
+                    href != url
+                        && !(href.starts_with('/')
+                            && !href.starts_with("//")
+                            && base
+                                .as_ref()
+                                .is_some_and(|u| u.join(href).is_ok_and(|resolved| resolved == *u)))
+                })
+            }
             _ => false,
         })
 }
