@@ -17,6 +17,11 @@ python3 shadow_languages.py latest.index --review
 python3 release_languages.py reviews.jsonl --candidate r29b --index latest.index
 ```
 
+Save each report privately. On later runs add `--prior-gate previous.json`
+to carry over every required language, including ones absent from the
+current traffic. This option can be repeated. Prior ratings, counts and
+capture evidence never contribute to the new candidate.
+
 Use a fresh, independently selected sample of matched production attempts.
 Freeze the sample before reading outputs, blind the parser names, include
 failures and record all outcomes using the schema in `language_gate.py`.
@@ -26,8 +31,8 @@ input digest, so record the deployed build digest separately for traceability.
 Do not reuse an engine label across builds.
 
 The check covers the 26 languages requested on December 21–22, 2026,
-Afrikaans observed under an English request on December 23, and languages
-in supplied indexes and reviews. The Afrikaans discovery page was promotional
+Afrikaans, Azerbaijani and Hindi observed in subsequent reviews, and
+languages in supplied indexes and reviews. The Afrikaans discovery page was promotional
 and contributes no eligible reporting evidence. Extend `REQUIRED` when new
 languages appear. Promotion requires 95% retention in each language and at
 least 20 eligible stories per language. This starting minimum is a screening

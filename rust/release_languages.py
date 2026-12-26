@@ -5,9 +5,11 @@ from pathlib import Path
 import subprocess
 import sys
 
-# Requested languages observed on December 21–22. Keep low-volume languages
-# in scope even when absent from today's traffic.
-REQUIRED = frozenset("af ar bn cs de el en es fa fr he hu id it ja ko no pl pt ru th tr uk ur uz vi zh".split())
+from language_gate import LANGUAGE, unique_fields
+
+# Include languages identified by reviewers even if the caller requested
+# another language or a quiet interval has no matching stories.
+REQUIRED = frozenset("af ar az bn cs de el en es fa fr he hi hu id it ja ko no pl pt ru th tr uk ur uz vi zh".split())
 REFERENCE = "426c926753534c76cb5a681c6e7fec89212f79d3"
 
 
@@ -42,9 +44,18 @@ def main():
     parser.add_argument("reviews", type=Path)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--index", type=Path, action="append", required=True)
+    parser.add_argument("--prior-gate", type=Path, action="append", default=[],
+                        help="Carry forward language names only from a previous gate report")
     args = parser.parse_args()
     try:
         languages, evidence = coverage(args.index, args.candidate)
+        for path in args.prior_gate:
+            # A change of engine invalidates old outcomes, never the language list.
+            previous = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+            names = previous["languages"]
+            if not isinstance(names, dict) or not names or not all(LANGUAGE.fullmatch(k) for k in names):
+                raise ValueError(f"{path}: expected a nonempty map of story languages")
+            languages.update(names)
         for number, line in enumerate(args.reviews.read_text(encoding="utf-8").splitlines(), 1):
             if not line.strip():
                 continue
