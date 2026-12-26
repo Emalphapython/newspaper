@@ -1,0 +1,355 @@
+# EM Alpha Newspaper
+
+The `emalpha-newspaper` crate extracts an article from decoded HTML. It works
+offline without a Python runtime. The optional Python wheel has the same
+distribution name and imports as `emalpha_newspaper`.
+
+## Multilingual promotion check
+
+Run from this directory. Keep indexes, archives and review files private.
+The index is a JSON list of pairs containing an ISO timestamp and a relative
+path to a schema 2 archive from the same directory. Include all windows
+being assessed. The first command prioritizes investigations. Its flags
+are not labels for the independent review.
+
+```sh
+python3 shadow_languages.py latest.index --review
+python3 release_languages.py reviews.jsonl --candidate r29b --index latest.index
+```
+
+Use a fresh, independently selected sample of matched production attempts.
+Freeze the sample before reading outputs, blind the parser names, include
+failures and record all outcomes using the schema in `language_gate.py`.
+Review the actual language even for automatic detection. Confirm the Python
+revision against the consumer pin. The archive provides an engine label and
+input digest, so record the deployed build digest separately for traceability.
+Do not reuse an engine label across builds.
+
+The check covers the 26 languages requested on December 21–22, 2026,
+Afrikaans observed under an English request on December 23, and languages
+in supplied indexes and reviews. The Afrikaans discovery page was promotional
+and contributes no eligible reporting evidence. Extend `REQUIRED` when new
+languages appear. Promotion requires 95% retention in each language and at
+least 20 eligible stories per language. This starting minimum is a screening
+threshold, not a statistical guarantee. Report missing evidence explicitly.
+Exit 0 passes, 1 holds promotion and 2 indicates invalid evidence. A shadow
+build can collect evidence while promotion is on hold. Keep title, date,
+latency and resource checks separate from the editorial result.
+
+## Native use
+
+Add the crate by path from the consuming Rust project with
+`cargo add emalpha-newspaper --path /path/to/newspaper/rust`.
+
+```rust
+use emalpha_newspaper::parse_with_url;
+
+let article = parse_with_url(
+    "<title>Markets rise</title><article><p>The market rose again today.</p></article>",
+    "https://example.org/2024/03/01/markets",
+    "en",
+);
+assert_eq!(article.title, "Markets rise");
+assert_eq!(article.text, "The market rose again today.");
+assert_eq!(article.publish_date.as_deref(), Some("2024-03-01T00:00:00"));
+```
+
+Use `parse(html, language)` when no URL is available. An empty language uses
+the root HTML language. Unknown languages use English stopwords. The article
+keeps raw date candidates and the resolved ISO 8601 value. The first URL date candidate is checked before metadata. An incomplete or
+invalid candidate falls through to metadata. Dates followed by numeric IDs
+in the slug are a fallback when metadata is absent. A compact date directory
+can also supply the day when the numeric filename repeats that date. The ID
+does not supply a time of day. Numeric offsets are
+preserved. Ambiguous abbreviations such as IST produce a local time without an offset.
+
+## Recovering an empty article offline
+
+`parse_with_url` can recover a missing body from a Next.js primary record,
+a Nuxt indexed news response, or an Arc Fusion story literal on a failed
+article layout. These readers require corroborating page and story metadata.
+They read data without executing scripts. Unknown routes, mismatched articles
+and detected access restrictions do not qualify. Existing nonempty text
+takes priority over these readers.
+
+When a body is still empty, `inspect(html, url, language)` returns the article
+and at most one unambiguous same-origin HTTPS JSON alternate declared in
+the head. To audit declarations even on successful pages, use
+`article_links::discover(html, url)`. Neither call makes a request.
+A declaration is only a candidate. There is no endpoint guessing, script
+evaluation, automatic HTTP client or browser dependency.
+
+For an authorized response cache keyed by the full declared URL, use
+
+```rust
+use emalpha_newspaper::parse_with_cache;
+use std::collections::HashMap;
+
+let cache: HashMap<String, String> = HashMap::new();
+let html = r#"<link rel="alternate" type="application/json" href="/wp-json/wp/v2/posts/24">"#;
+let article = parse_with_cache(html, "https://publisher.example/news/exports/", "en",
+    |key| cache.get(key).map(String::as_str));
+assert!(article.text.is_empty()); // No matching cached response.
+```
+
+The cache callback runs at most once. A miss, wrong post ID, unsupported
+schema, restricted record or invalid response preserves the HTML result.
+`parse_response(json, page_url, language)` is a separate entry point for
+a public WordPress post or an active Parliament post supplied by a caller
+that has already verified the response source and access. A matching slug
+alone does not establish provenance. Keep untrusted references out of
+network clients unless access, DNS, destination and redirect policies have
+been checked independently.
+
+The Python extension exposes `inspect_article(html, url, language)` returning
+`((title, text, publish_date, meta_lang), links)`, and
+`parse_cached_article(html, url, language, response_url, json)` returning
+those four fields. `parse_article_response(json, url, language)` returns the
+fields or `None`. These functions leave the scraper's retry and download
+policy under caller control. A recovered body can still lack a date.
+
+## Optional Python integration
+
+From the repository root with Rust and Python 3.11+ available, install
+`python -m pip install ./rust` for the standalone wheel. For the compatibility
+adapter, also install the local fork and its Python dependencies. The wheel
+alone does not replace an existing installation of the fork.
+
+```python
+from newspaper import Article
+
+article = Article("https://example.org/story", language="en",
+                  fetch_images=False, parser_engine="rust")
+article.set_html("<article><p>The market rose again today.</p></article>")
+article.parse()
+print(article.title, article.text, article.publish_date)
+```
+
+The checkout defaults to Python. Set `NEWSPAPER_ENGINE=rust` with the
+standalone extension installed to opt in. The adapter uses Rust for the
+headline, body, language detection and publication date. Python supplies
+legacy fields such as authors and DOM handles on demand. Image fetching
+can make network requests. Disable it for offline comparisons. Retaining
+article HTML or requesting legacy fields adds processing and memory cost.
+The standalone Rust crate does not download pages, discover sources,
+summarize or extract keywords. Language-specific segmentation, article
+boundaries and full dateutil grammar remain incomplete.
+
+### Combined newspaper3k wheel
+
+From the repository root with Maturin and the fork dependencies installed,
+use a fresh output directory and an isolated Python environment.
+
+```sh
+python rust/build_dropin.py --out rust/target/dropin
+python -m pip install --no-deps --target rust/target/installed rust/target/dropin/*.whl
+python -I rust/check_dropin.py rust/target/installed
+```
+
+This wheel bundles the extension as `newspaper.emalpha_newspaper`. It
+uses Rust by default with the existing `from newspaper import Article`
+API. Use the wheel in place of the pinned newspaper3k dependency in a
+test environment. Build for the target platform and test before rollout.
+Set `NEWSPAPER_ENGINE=python` and restart to switch back to Python.
+Reinstall the pinned fork for a complete rollback.
+
+### Reading saved article sections
+
+The regular parser accepts public previews, including expandable text and
+comparison rows when their column order matches the title. A nonempty preview
+can prevent a caller from retrying. It does not establish full article coverage.
+
+For local HTML you are authorized to process, Rust exposes
+`archived_body(html, &article.title)`. The same function is available directly
+on the extension in Python.
+
+```python
+from emalpha_newspaper import archived_body
+
+stored_section = archived_body(saved_html, article.title)
+```
+
+This separate reader can return subscriber-marked text already stored in the
+input. It never downloads a page or runs JavaScript. It requires a single
+matching structured headline and returns either the stored article body or
+a declared section. If a restricted section is absent, a unique reader copy
+with the entire visible introduction and matching title may also qualify. A section may omit or repeat the introduction. Keep the
+result separate from the regular body until you check for overlap. Missing or
+ambiguous matches return `None`. The scraper adapter never calls it automatically.
+
+### Release checks for consumers
+
+The scraper pin `426c926753534c76cb5a681c6e7fec89212f79d3` predates the
+adapter and silently ignores the engine option. Update the fork dependency
+and its lock file together when testing a migration. Install the matching
+wheel built for the target OS and architecture. Use a fresh environment.
+An older wheel may expose `parse` without `parse_article_with_metadata`.
+
+Verify engine selection before accepting traffic. Run this from outside
+the checkout to test the fork with the standalone extension. Use the
+combined wheel check above for the bundled installation.
+
+```sh
+NEWSPAPER_ENGINE=rust python - <<'PY'
+from newspaper import Article
+from emalpha_newspaper import parse_article_with_metadata
+
+def check(html):
+    a = Article("https://example.org/story", fetch_images=False, language="en")
+    if getattr(a.config, "parser_engine", None) != "rust":
+        raise RuntimeError("The installed fork ignored NEWSPAPER_ENGINE")
+    a.set_html(html)
+    a.parse()
+    return a
+
+if check("<article><p>Access denied</p></article>").text:
+    raise RuntimeError("The caller would skip a retry")
+body = "The city council will meet on Friday to consider the new plan."
+a = check('<meta property="article:published_time" content="2021-07-01T1230Z">'
+          f'<article><p>{body}</p></article>')
+if a.text != body or not a.publish_date or a.publish_date.isoformat() != "2021-07-01T12:30:00+00:00":
+    raise RuntimeError("Body or date mismatch")
+PY
+```
+
+Compare saved requests with the same explicit language, fallback order and
+date windows as the caller. Review severe truncation and repeated short
+responses even when both bodies are nonempty. Validate on a separate set
+of manually reviewed pages before enabling writes. Keep Python as the
+default until these checks pass. For the standalone setup, unset the variable and
+restart to restore Python. No new downloads are needed for a paired comparison.
+
+## Empty bodies and article boundaries
+
+The caller may retry a URL when the body is empty. The parser first scores
+visible prose. Empty results can trigger local recovery from published
+structured data, completed server-rendered segments, or a page layout that
+encloses a corroborated story. These passes reuse the supplied document.
+They do not fetch a URL or run JavaScript.
+
+`src/stream.rs` recognizes literal React completion and insertion messages.
+It follows reachable templates for at most six passes and reorders inserted
+segments by their slots. Incomplete streams, conflicting access signals and
+hidden text can still yield empty or partial results. A video page may
+yield its written description. A gallery or live blog may lack a single
+article body. Treat these distinctions as part of the migration review.
+
+Use `cargo test --locked --test streamed --test free_stream --test explicit_free`
+for stream and access controls. Use `cargo test --locked --test anchors
+--test story_wrappers --test recovered_quality --test prose_modules` for
+misnested links, layout filters and multi-section stories.
+
+## Offline verification
+
+From the repository root with the extension and Python dependencies installed:
+
+```sh
+python rust/test_compatibility.py -v
+python rust/test_compatibility.py --report
+python rust/benchmark.py python --output rust/target/reference.json
+python rust/benchmark.py rust --output rust/target/native.json --compare rust/target/reference.json
+```
+
+The benchmark uses a fixed URL and explicit English by default. To test HTML
+language detection pass `--language auto` to both commands. It times article
+construction, decoding and parsing, excluding file reads. RSS includes the
+interpreter and retained benchmark outputs. The Python side performs additional
+metadata work. Compare the exact results and changed retry outcomes.
+
+From this directory run `cargo test --workspace --locked` and
+`cargo package --locked --allow-dirty` to check the source archive. The
+46 stopword lists are bundled for standalone builds. Run
+`diff -qr ../newspaper/resources/text stopwords` after dictionary changes.
+The saved HTML comparison scripts require the full repository checkout.
+
+For a regression audit, keep the previous Rust JSON before rebuilding. Run
+`python rust/body_audit.py reference.json previous.json native.json` using
+outputs from the same fixtures and language mode. Exact bodies include
+paragraph order and spacing. The separate paragraph count matches repeated
+paragraphs up to their frequency in each article, ignoring order. Inspect
+extra output and changes to empty bodies before drawing conclusions about
+quality or retries. URL lists alone can exercise URL date recognition only.
+
+### Parallel and corpus benchmarks
+
+Run `python rust/benchmark_threads.py --workers 4 --runs 5` from the checkout
+with the extension installed. This checks every parallel result against serial
+Rust, using decoded fixtures. It includes Python to Rust conversion and thread
+scheduling. The process RSS includes cached inputs and serial outputs.
+
+For a larger offline run, supply one URL per line and a private directory
+containing decoded UTF-8 HTML. Line zero corresponds to `0.gz` (gzip) or
+`0.html` (plain text). Make the URL list and inputs immutable while benchmarking.
+From `rust/` run the following commands with fresh output paths.
+
+```sh
+cargo build --example corpus --release --locked
+target/release/examples/corpus urls.txt pages 1 serial.tsv
+target/release/examples/corpus urls.txt pages 6 parallel.tsv
+```
+
+The optional final two arguments limit the run to a zero-based range with an
+exclusive upper bound. Sort rows by index and compare all columns except
+`parse_ns` between runs of the same build. Wall time includes reads,
+decompression, hashing and writing output. Summed parse time overlaps across
+workers. Missing pages, invalid UTF-8 and read failures are counted separately.
+An `ok` row only establishes a nonempty body. Identical bodies across URLs can
+be syndication, boilerplate or blocks. Check samples before drawing conclusions.
+
+For paired Python API checks, supply one unique input index per line in
+`indices.txt` and gzip inputs. Use a clean checkout of the consumer pin for
+the Python reference. Both runs disable network access in the worker and use
+automatic language selection and the original URL.
+
+```sh
+python compare_corpus.py python /path/to/pin urls.txt pages indices.txt python.tsv --workers 3
+python compare_corpus.py rust .. urls.txt pages indices.txt rust.tsv --workers 3
+```
+
+Check equal indices and HTML hashes before comparing output hashes or timings.
+The per-page times include Article construction and parsing, excluding reads.
+The pinned fork also processes additional metadata. RSS is a per-worker
+high-water mark in the units returned by the operating system. Keep all URL
+lists, page snapshots, and result files outside version control.
+
+When iterating on misses, freeze the original Python-only and both-empty
+indices before editing. Replay both groups, then compare the full corpus
+against the previous Rust build. Check bodies that became empty, large length
+changes, lost exact matches, and new text on controls. Compare actual paragraphs
+against the corresponding story region. Either parser can select a link list,
+promotion or incomplete preview. A corpus used to tune extraction is a
+development benchmark and cannot establish general accuracy.
+
+For the combined installation, pass `bundled /path/to/installed` in place
+of `rust ..`. Use `python parity.py python.tsv rust.tsv` to check input
+identity and exact agreement. To score a review, append
+`--review sample.ids decisions.tsv`. Freeze one index per line before
+reviewing. The tab-separated header is `index expected actual body evidence`
+with the two body SHA-256 values, a verdict and a short reason. Use
+`same` for equivalent facts, `missing` or `extra` relative to Python,
+`different` for conflicting content, and `uncertain` for unresolved cases.
+Only confirmed `dead`, `promo` and `dynamic` cases leave the denominator.
+Joint scores require matching titles and dates alongside equivalent
+nonempty bodies. Report language agreement separately.
+
+### Checking the caller's saved-HTML retry
+
+For both runs append `--caller-languages languages.txt` to the comparison
+commands above. Put one language per URL in the same order as the URL
+list. The first two characters are passed to Article. Only an empty body
+triggers a second parse with a new Article and the same language-attribute
+removal used by the scraper. Exceptions remain visible. No HTTP requests
+or proxy retries are made. The extra columns contain a URL digest, requested
+language and parse attempt count. The comparison rejects different URLs or
+language settings in this mode and reports the retry transitions. Historical
+files from automatic language mode only establish HTML identity. Keep their
+original URL list with them. A date agreement includes two absent dates.
+Check missing dates separately when assessing publication windows.
+
+Within the reviewed sample, divide `joint_all` by `eligible` for equal
+article facts, exact title, ISO timestamp and language. This counts
+`joint_both_dates_absent` rows with no date in either result. The separate
+`retained_*` counts use `reference_nonempty` as their denominator and
+accept additional information in the candidate. A candidate-only recovery
+never contributes to either numerator. Keep uncertain cases in the
+denominator and report the number and reasons for exclusions.

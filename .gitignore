@@ -40,3 +40,6 @@ nosetests.xml
 .project
 .pydevproject
 venv
+
+# Local production benchmark snapshots, never distributed
+/.local-benchmarks/
