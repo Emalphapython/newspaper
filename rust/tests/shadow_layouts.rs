@@ -62,3 +62,22 @@ fn encoded_pdf_payload_is_not_a_story() {
         .text
         .contains("MONEYnow"));
 }
+
+#[test]
+fn share_in_verified_relative_article_path() {
+    let h = format!(
+        "<main><article><div class='story article_scroll_post_financebank-share-price-42' data-page-url='/finance/bank-share-price-42'>
+        <p>{LEAD}</p><div class='share'><p>Share this story with friends</p></div><p>{END}</p></div></article></main>"
+    );
+    let text = parse(&h, "en").text;
+    assert!(text.contains(LEAD) && text.contains(END));
+    assert!(!text.contains("friends"));
+    for other in [
+        h.replace("/finance/", "/sports/"),
+        h.replace("story article", "share article"),
+        h.replace("bank-share", "bank-promo-share"),
+        h.replace("article>", "section>"),
+    ] {
+        assert!(!parse(&other, "en").text.contains(LEAD));
+    }
+}
