@@ -10,6 +10,18 @@ fn opening_prose_nested_across_ad() {
         "{text}"
     );
 
+    // The outer story has a corroborated headline and its own paragraphs.
+    // Its first section is still part of the report after scoring the title.
+    let fact = "The ministry also reported a shortage of doctors in three districts.";
+    let titled = format!("<title>Public health review | News</title>{html}").replacen(
+        &format!("<p>{last}</p>"),
+        &format!("<p>{fact}</p>"),
+        1,
+    );
+    let result = parse(&titled, "en").text;
+    assert!(result.starts_with(first) && result.contains(fact) && result.ends_with(last));
+    assert!(!result.contains("promotion"));
+
     for boundary in ["<h1>Different report</h1>", "<form>Subscribe</form>"] {
         let other = html.replace(
             "<article><div class='news-details'>",
