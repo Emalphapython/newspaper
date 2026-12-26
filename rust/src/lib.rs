@@ -2728,6 +2728,43 @@ fn restricted_newsletter_section(e: ElementRef, attrs: &VisibilityAttrs) -> bool
             .any(|a| named(a, "paid-content") && free_newsletter_body(a))
 }
 
+// Some headline feeds use clickable spans instead of links. Require an
+// explicit news column and a navigation target in every row.
+fn headline_feed(table: ElementRef) -> bool {
+    if !table.child_elements().any(|head| {
+        head.value().name() == "thead"
+            && head
+                .child_elements()
+                .flat_map(|row| row.child_elements())
+                .any(|cell| cell.value().name() == "th" && cell.attr("data-name") == Some("News"))
+    }) {
+        return false;
+    }
+    let mut count = 0;
+    for group in table.child_elements() {
+        match group.value().name() {
+            "thead" => continue,
+            "tbody" => (),
+            _ => return false,
+        }
+        for row in group.child_elements() {
+            if !row
+                .child_elements()
+                .flat_map(|cell| cell.child_elements())
+                .any(|target| {
+                    target.value().name() == "span"
+                        && named(target, "href")
+                        && target.attr("data-nid").is_some_and(|id| !id.is_empty())
+                })
+            {
+                return false;
+            }
+            count += 1;
+        }
+    }
+    count >= 2
+}
+
 fn hidden_except_svg(
     e: ElementRef,
     in_story: bool,
@@ -2736,6 +2773,9 @@ fn hidden_except_svg(
     branding: bool,
 ) -> bool {
     let tag = e.value().name();
+    if tag == "table" && headline_feed(e) {
+        return true;
+    }
     // These elements cannot be article prose, even inside a story or on
     // retry. Recovery helpers also rely on this check for ancestors.
     if matches!(
@@ -5891,6 +5931,9 @@ fn select_body(
     // A list of clipped stories can collectively outscore a full article.
     // Require a separate linked heading in the same list item.
     passages.retain(|p| {
+        if standalone_widget(&p.text) {
+            return false;
+        }
         if !p.paragraph || !(p.text.ends_with("...") || p.text.ends_with('…')) {
             return true;
         }
@@ -8755,6 +8798,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     if encoded_pdf
         || offer_only
         || challenge
+        || standalone_widget(&article.text)
         || interstitial(&article.text)
         || breadcrumb_only(&doc, &article.text)
     {
@@ -10111,6 +10155,43 @@ fn breadcrumb_only(doc: &Html, text: &str) -> bool {
 fn comment_notice(text: &str) -> bool {
     text.starts_with("请遵守《互联网电子公告服务管理规定》")
         && text.ends_with("评论内容只代表网友个人观点，与本网站立场无关。")
+}
+
+// An entire widget can outrank reporting. Reject only a standalone
+// control or unexpanded reading, never a sentence that quotes it.
+fn standalone_widget(text: &str) -> bool {
+    if text.len() > 256 {
+        return false;
+    }
+    match text.as_bytes().first() {
+        Some(b'{') if text.starts_with("{{") => {
+            let Some((reading, unit)) = text[2..].split_once("}}") else {
+                return false;
+            };
+            matches!(unit.trim(), "°C" | "°F")
+                && !reading.trim().is_empty()
+                && !reading.contains(['{', '}', '\n'])
+        }
+        Some(b'L') => {
+            let Some(host) = text
+                .strip_prefix("Listen to the latest songs")
+                .and_then(|tail| tail.trim_start().strip_prefix(", only on "))
+            else {
+                return false;
+            };
+            host.contains('.')
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        }
+        _ => matches!(
+            text,
+            "התנתקות\n\nהאם אתה רוצה להתנתק?" | "האם אתה רוצה להתנתק?"
+        ),
+    }
 }
 
 fn interstitial(text: &str) -> bool {
