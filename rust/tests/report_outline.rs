@@ -42,3 +42,88 @@ fn ordinary_numbered_reporting_remains() {
     );
     assert!(parse(&html, "en").text.contains("Growth by region"));
 }
+
+#[test]
+fn the_active_article_takes_priority_over_a_long_methodology_tab() {
+    let methods = "This section explains the methods we use to collect, aggregate and check the monthly industry statistics.";
+    let background = format!("<p>{methods}</p>").repeat(18);
+    let page = format!(
+        r#"<main><section class="pane on" id="report"><article><h1>Prices rose in the capital</h1>
+        <div><p>{OPEN}</p><p>{CLOSE}</p></div></article></section>
+        <section class="pane" id="details"><div>{background}</div></section></main>"#
+    );
+    // The publisher also renders a directory of company cards as articles.
+    let cards = "<article><h3>Capital Bikes</h3><p>The company has dealerships in three major cities.</p></article>".repeat(4);
+    for active in [
+        page.clone(),
+        page.replace(&background, &format!("{background}{cards}")),
+        page.replace("pane on", "tab-pane active")
+            .replace("class=\"pane\"", "class=\"tab-pane\""),
+        page.replace("pane on", "pane is-active"),
+        format!(
+            r#"<script type="application/ld+json">{{"@type":"WebSite","headline":"Publisher home"}}</script>{page}"#
+        ),
+    ] {
+        let text = parse(&active, "en").text;
+        assert!(text.contains(OPEN) && text.contains(CLOSE), "{text}");
+        assert!(!text.contains(methods));
+    }
+    for ordinary in [
+        page.replacen("<div>", "<div><h2><a href='/other'>Other news</a></h2>", 1),
+        page.replace("<h1>", "<a href='/other'><h1>")
+            .replace("</h1>", "</h1></a>"),
+        format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","headline":"A different report"}}</script>{page}"#
+        ),
+        format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","headline":"Prices rose in the capital","url":"https://example.com/something-else"}}</script>{page}"#
+        ),
+        format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","headline":"Prices rose in the capital","isAccessibleForFree":false}}</script>{page}"#
+        ),
+        format!(r#"<link rel="canonical" href="https://example.com/something-else">{page}"#),
+        page.replace(
+            "</div></article>",
+            "<p data-status='draft'>An unrelated preliminary estimate.</p></div></article>",
+        ),
+        page.replace(&background, &format!("<article>{background}</article>")),
+        page.replace(
+            "<main>",
+            "<meta property='og:title' content='Unrelated story'><main>",
+        ),
+        page.replacen("<div>", "<div data-status='draft'>", 1),
+        page.replacen("<div>", "<div data-page-url='/another'>", 1),
+        page.replace(&background, &format!("<p>{OPEN} {CLOSE}</p>{background}")),
+        page.replace(OPEN, &format!("{}…", &OPEN[..68]))
+            .replace(CLOSE, &format!("{}...", &CLOSE[..70])),
+        format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","headline":"Prices rose in the capital","articleBody":"{methods}"}}</script>{page}"#
+        ),
+        page.replace("pane on", "pane"),
+        page.replace("class=\"pane\"", "class=\"pane on\""),
+        page.replace("<article>", "<article hidden>"),
+        page.replace(&format!("<p>{CLOSE}</p>"), ""),
+        page.replace("<article>", "<article data-page-url='/different'>"),
+        page.replace("<h1>", "<h1 hidden>"),
+        page.replace("<h1>", "<h1><a href='/other'>More news</a>"),
+        page.replace(CLOSE, OPEN),
+        page.replace(
+            "<main>",
+            "<title>Baseball scores from around the world</title><main>",
+        ),
+        page.replace(
+            &format!("<p>{OPEN}"),
+            &format!("<p data-status='draft'>{OPEN}"),
+        ),
+        page.replace(
+            &background,
+            &format!("<p>{OPEN}</p><p>{CLOSE}</p>{background}"),
+        ),
+        page.replace(
+            &background,
+            &format!("<article itemprop='articleBody'>{background}</article>"),
+        ),
+    ] {
+        assert!(parse(&ordinary, "en").text.contains(methods), "{ordinary}");
+    }
+}

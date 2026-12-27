@@ -169,7 +169,91 @@ pub(super) fn page_article<'a>(
     }) {
         return None;
     }
+    let caption = |p: &Passage| {
+        doc.tree.get(p.id).is_some_and(|n| {
+            n.ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|e| matches!(e.value().name(), "figure" | "figcaption"))
+        })
+    };
+    // Preserve a parent with its own reporting, even if the publisher
+    // also describes a short summary in its metadata.
+    if caption(lead) || caption(second) {
+        if let Some(id) = corroborated_child(doc, owner, rows, name, address) {
+            return Some((id, name));
+        }
+    }
     Some((owner.id(), name))
+}
+
+// The owner can wrap a headline, a deck and a photo around a nested
+// report. Use the declared body as evidence for the visible paragraphs,
+// never as the source of missing text.
+fn corroborated_child(
+    doc: &Html,
+    owner: ElementRef,
+    rows: &[Passage],
+    name: &str,
+    address: &str,
+) -> Option<NodeId> {
+    let mut nested = owner
+        .child_elements()
+        .filter(|e| e.value().name() == "article");
+    let child = nested.next()?;
+    // A correction can appear on either side of the nested report.
+    // Preserve all opening paragraphs and any further reporting, while
+    // allowing short navigation labels after the article.
+    let mut passages = rows.iter();
+    let opening = passages
+        .by_ref()
+        .take_while(|p| p.article != Some(child.id()))
+        .filter(|p| p.article == Some(owner.id()))
+        .count();
+    if opening != 2
+        || passages.any(|p| {
+            p.article == Some(owner.id())
+                && (p.sentence || p.unlinked && p.text.chars().nth(39).is_some())
+        })
+        || nested.next().is_some()
+        || embedded::disputed_publication(doc.root_element(), address)
+        || owner_layout::uncertain_source(child, address)
+        // Only a heading in the column can introduce its direct paragraphs.
+        // A nested card's link belongs to that card.
+        || child.descendent_elements().any(|e| {
+            e.value().name() == "h1"
+                || e.parent().is_some_and(|p| p.id() == child.id())
+                    && owner_layout::linked_heading(e)
+        })
+    {
+        return None;
+    }
+    let embedded::ArticleRecord::Single(Some(body)) = embedded::matching_report(doc, name, address)
+    else {
+        return None;
+    };
+    let mut lines = Vec::new();
+    for p in rows.iter().filter(|p| p.article == Some(child.id())) {
+        let e = doc.tree.get(p.id).and_then(ElementRef::wrap)?;
+        if e.parent()?.id() != child.id()
+            || e.descendants()
+                .filter_map(ElementRef::wrap)
+                .any(|n| owner_layout::uncertain_source(n, address))
+        {
+            return None;
+        }
+        match e.value().name() {
+            "p" => lines.push(p.text.as_str()),
+            tag if heading_tag(tag) && p.unlinked => (),
+            _ => return None,
+        }
+    }
+    (lines
+        .iter()
+        .filter(|line| line.chars().nth(39).is_some())
+        .nth(1)
+        .is_some()
+        && normalize(&lines.join(" ")) == normalize(&body))
+    .then_some(child.id())
 }
 
 pub(super) fn recover(
@@ -243,13 +327,10 @@ pub(super) fn recover(
         return streamed(root, title, description);
     }
     let empty = HashSet::new();
-    let public = |e: ElementRef| {
-        !hidden(e, true, &empty, false, false) && !access_marker(e) && !hidden_control(e)
-    };
     let visible = |e: ElementRef| {
         std::iter::once(e)
             .chain(e.ancestors().filter_map(ElementRef::wrap))
-            .all(public)
+            .all(public_element)
     };
     let mut headings = elements().filter(|e| e.value().name() == "h1" && visible(*e));
     let heading = headings.next()?;
@@ -279,7 +360,7 @@ pub(super) fn recover(
     }
     let mut lines = Vec::new();
     let mut before_prose = true;
-    for child in body.child_elements().filter(|e| public(*e)) {
+    for child in body.child_elements().filter(|e| public_element(*e)) {
         // HTML5 closes a paragraph when it encounters a section. Preserve
         // the deck and its line breaks when the publisher confirms it below.
         if lines.is_empty()
@@ -297,7 +378,7 @@ pub(super) fn recover(
         } else if before_prose {
             if let Some(caption) = child
                 .child_elements()
-                .find(|e| named(*e, "img_box_desc") && public(*e))
+                .find(|e| named(*e, "img_box_desc") && public_element(*e))
             {
                 lines.push(visible_heading(caption, &empty));
             }
@@ -364,11 +445,7 @@ fn widget_replacement(
     }
     let empty = HashSet::new();
     let clean = |n: ElementRef| {
-        !hidden(n, true, &empty, false, false)
-            && !unrelated_detail(n)
-            && !access_marker(n)
-            && !sponsored_element(n)
-            && !named(n, "paywall")
+        !hidden(n, true, &empty, false, false) && !unrelated_detail(n) && !named(n, "paywall")
     };
     let visible = |e: ElementRef| {
         clean(e)
@@ -422,11 +499,14 @@ fn widget_replacement(
             .child_elements()
             .find(|e| named(*e, "visitor") && owns(*e))?;
         let body = visitor.prev_siblings().find_map(ElementRef::wrap)?;
+        if !named(body, "article-body") {
+            return None;
+        }
         let wrapper = body
             .child_elements()
             .find(|e| named(*e, "article-body__text"))?;
         let p = wrapper.child_elements().next()?;
-        if named(body, "article-body") && (recovery_locked(doc, html) || !visible(p)) {
+        if recovery_locked(doc, html) || !visible(p) {
             return Some(String::new());
         }
         let lead = visible_heading(p, &empty);
@@ -442,12 +522,10 @@ fn widget_replacement(
                     v.pointer("/hasPart/cssSelector").and_then(|v| v.as_str()) == Some(".paywall")
                 })
         };
-        return (named(body, "article-body")
-            && wrapper.child_elements().nth(1).is_none()
+        return (wrapper.child_elements().nth(1).is_none()
             && (!access_denied(html)
                 || (desc.ends_with('…') && scoped() && lead.chars().count() <= 220))
             && p.value().name() == "p"
-            && visible(p)
             && lead.starts_with(desc.trim_end_matches('…')))
         .then_some(lead);
     }

@@ -99,13 +99,20 @@ fn stale_article(doc: &Html, item: &serde_json::Value) -> bool {
         })
 }
 
-// Only trust a single article matching the page headline. Nested recommendations
-// and arbitrary script assignments must never satisfy an empty extraction.
-pub(crate) fn structured_body(doc: &Html, title: &str) -> Option<String> {
-    let title = normalize(title);
-    if title.is_empty() {
-        return None;
-    }
+pub(super) enum ArticleRecord<T> {
+    Missing,
+    Single(T),
+    Conflict,
+}
+
+// Only a single article record can establish the owner of a report.
+// Leave adjacent cards and metadata about other page components out.
+fn article_record<T>(
+    doc: &Html,
+    field: &str,
+    read: impl Fn(&serde_json::Value) -> Option<T>,
+) -> ArticleRecord<T> {
+    use ArticleRecord::*;
     let mut candidate = None;
     for script in doc
         .root_element()
@@ -120,7 +127,7 @@ pub(crate) fn structured_body(doc: &Html, title: &str) -> Option<String> {
         let Some(json) = script
             .text()
             .next()
-            .filter(|s| s.len() <= 256 * 1024 && s.contains("articleBody"))
+            .filter(|s| s.len() <= 256 * 1024 && s.contains(field))
         else {
             continue;
         };
@@ -139,15 +146,69 @@ pub(crate) fn structured_body(doc: &Html, title: &str) -> Option<String> {
                 continue;
             }
             if candidate.is_some() || restricted_part(item) || stale_article(doc, item) {
-                return None;
+                return Conflict;
             }
-            candidate = Some((
-                normalize(item["headline"].as_str()?),
-                item["articleBody"].as_str()?.to_owned(),
-            ));
+            candidate = read(item);
+            if candidate.is_none() {
+                return Conflict;
+            }
         }
     }
-    let (headline, body) = candidate?;
+    candidate.map_or(Missing, Single)
+}
+
+// A missing article record leaves the visible page as evidence. A conflicting
+// article record cannot be treated as missing, even if the page title matches.
+pub(super) fn matching_report(doc: &Html, name: &str, url: &str) -> ArticleRecord<Option<String>> {
+    let same_page = |v: &str| {
+        v == url
+            || (!url.is_empty()
+                && !url.contains(['?', '#'])
+                && v.trim_end_matches('/') == url.trim_end_matches('/'))
+    };
+    let root = doc.root_element();
+    let address = super::open_graph(root, "og:url").unwrap_or(url);
+    if !same_page(address) || conflicting_url_with_alias(root, address, same_page) {
+        return ArticleRecord::Conflict;
+    }
+    article_record(doc, "headline", |item| {
+        let page = &item["mainEntityOfPage"];
+        let addresses = [
+            item.get("url"),
+            item.get("canonicalUrl"),
+            page.get("@id"),
+            page.get("url"),
+            page.is_string().then_some(page),
+        ];
+        if name.is_empty()
+            || normalize(item["headline"].as_str()?) != name
+            || disputed_state(item)
+            || addresses
+                .into_iter()
+                .flatten()
+                .any(|v| !v.as_str().is_some_and(same_page))
+        {
+            return None;
+        }
+        Some(item["articleBody"].as_str().map(str::to_owned))
+    })
+}
+
+// Only trust a single article matching the page headline. Nested recommendations
+// and arbitrary script assignments must never satisfy an empty extraction.
+pub(crate) fn structured_body(doc: &Html, title: &str) -> Option<String> {
+    let title = normalize(title);
+    if title.is_empty() {
+        return None;
+    }
+    let ArticleRecord::Single((headline, body)) = article_record(doc, "articleBody", |item| {
+        Some((
+            normalize(item["headline"].as_str()?),
+            item["articleBody"].as_str()?.to_owned(),
+        ))
+    }) else {
+        return None;
+    };
     // Flattened JSON-LD can incorporate entire stylesheets from a promotion.
     // Reject the contaminated field and leave the ordinary DOM fallbacks available.
     if body.contains('{') && body.contains('}') && body.contains("@media") && body.contains(':') {

@@ -360,6 +360,23 @@ free to retry. Isolated replacement characters are allowed.
 cargo test --locked --test archive_retry --test standalone_widgets --test competing_panels
 ```
 
+R29Z separates evidence about a report from labels on nearby page elements.
+A `no-premium` label on ad inventory need not exclude a completed server
+insertion. Require the recovered text to match one public column in full.
+Access controls on the story itself still apply.
+
+When a parent contains a short introduction and photo caption, the nested
+column can supply the story if its visible paragraphs match the publisher's
+article body in full. An active article tab can also outweigh a longer
+methodology or directory. Check the headline, two distinct paragraphs,
+competing bodies and any publisher metadata before changing the selection.
+Treat conflicting article metadata differently from missing metadata.
+These checks select visible reporting without rating its investment relevance.
+
+```sh
+cargo test --locked --test stream_assets --test stream_summary --test story_identity --test report_outline
+```
+
 ## Offline verification
 
 From the repository root with the extension and Python dependencies installed:
