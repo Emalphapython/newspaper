@@ -53,3 +53,45 @@ fn ad_wrapper_cannot_restore_a_restricted_story() {
     );
     assert!(parse(&page, "en").text.is_empty());
 }
+
+#[test]
+fn menu_dismissal_wrapper_keeps_the_story_ahead_of_a_confirmation() {
+    let story = format!("<div class='close-menu-container'><main><h1>Visitor levy changes</h1><article><p>{FIRST}</p><p>{LAST}</p></article></main></div>");
+    let notice = "<div><h4>Thank you</h4><p>Your request has been received and we will respond as soon as the team is available to review the details.</p></div>";
+    assert_eq!(
+        parse(&format!("{story}{notice}"), "en").text,
+        format!("{FIRST}\n\n{LAST}")
+    );
+    for kind in [
+        "class='ad'",
+        "class='newsletter'",
+        "class='related'",
+        "class='comments'",
+        "data-ad-slot='side'",
+    ] {
+        let layout = story.replace("<main>", &format!("<div {kind}><p>{AD}</p></div><main>"));
+        assert_eq!(
+            parse(&layout, "en").text,
+            format!("{FIRST}\n\n{LAST}"),
+            "{kind}"
+        );
+    }
+    for bad in [
+        story.replace("close-menu-container", "menu"),
+        story.replace("close-menu-container", "close-menu-container promo"),
+        story.replace("<main>", "<main hidden>"),
+        story.replace("<main>", "<main class='paywall'>"),
+        story.replace("<article>", "<article data-paid='true'>"),
+        story.replace("<main>", "<main inert>"),
+        story.replace("<article>", "<article data-premium='true'>"),
+        story.replace("<p>", "<p data-restricted='true'>"),
+        story.replace("article>", "div>"),
+        story.replace("main>", "section>"),
+        story.replace("h1>", "h2>"),
+        format!(
+            r#"<script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>{story}"#
+        ),
+    ] {
+        assert!(parse(&bad, "en").text.is_empty(), "{bad}");
+    }
+}

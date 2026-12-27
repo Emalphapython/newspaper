@@ -796,7 +796,11 @@ fn inactive(n: ElementRef) -> bool {
     id_or_class(n).any(|v| {
         v.split([' ', '-', '_'])
             .any(|word| matches!(word, "card" | "feed" | "menu" | "share" | "subscribe"))
-    }) || n.value().attrs().any(|(key, value)| match key {
+    }) || inactive_control(n)
+}
+
+fn inactive_control(n: ElementRef) -> bool {
+    n.value().attrs().any(|(key, value)| match key {
         "href" | "onclick" | "data-href" | "data-link" | "data-target-url" => true,
         "contenteditable" => value != "false",
         "role" => value.split_ascii_whitespace().any(|word| {
@@ -811,4 +815,139 @@ fn inactive(n: ElementRef) -> bool {
         }
         _ => false,
     })
+}
+
+// Strip only the selected lines attributable to a subscription panel.
+// A genuine public paragraph may precede an explicitly restricted section.
+pub(super) fn subscription_notice(doc: &Html, url: &str, selected: &mut String) {
+    let root = doc.root_element();
+    for n in root.descendent_elements() {
+        if named(n, "paywall-content-fallback")
+            && (hidden_control(n) || named(n, "hidden"))
+            && n.ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|a| named(a, "paywall"))
+            && contains_lines(n, selected)
+        {
+            *selected = public_lead(root, url).unwrap_or_default();
+            return;
+        }
+        if !named(n, "summary_fader") {
+            continue;
+        }
+        let Some(summary) = n.parent().and_then(ElementRef::wrap) else {
+            continue;
+        };
+        if super::article_declaration(summary, |item| {
+            let part = &item["hasPart"];
+            item["isAccessibleForFree"] == false
+                && part["isAccessibleForFree"] == false
+                && part["cssSelector"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix('.'))
+                    .is_some_and(|c| named(summary, c))
+        }) == Some(true)
+        {
+            let offer = super::next_element(summary)
+                .filter(|n| n.attr("id").is_some_and(|id| id.ends_with("sign_up")));
+            // Index complete lines once. The same fact can appear in the
+            // public lead and again in a longer continuation or sales pitch.
+            let mut notices = HashSet::new();
+            for panel in std::iter::once(summary).chain(offer) {
+                notices.extend(panel.text().map(normalize));
+                for p in panel
+                    .descendent_elements()
+                    .filter(|p| p.value().name() == "p")
+                {
+                    notices.insert(normalize(&p.text().collect::<String>()));
+                }
+            }
+            let mut public = summary
+                .prev_siblings()
+                .find_map(ElementRef::wrap)
+                .filter(|p| p.value().name() == "p" && !contested(*p, url))
+                .map(|p| normalize(&p.text().collect::<String>()));
+            *selected = selected
+                .split("\n\n")
+                .filter(|line| {
+                    !notices.contains(*line)
+                        || public.take_if(|lead| lead.as_str() == *line).is_some()
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            return;
+        }
+    }
+}
+
+// A menu layout can enclose the entire main. Recover just the visible
+// paragraph after the headline when both fields match this URL's article.
+fn public_lead(root: ElementRef, url: &str) -> Option<String> {
+    use super::embedded;
+    let mut headings = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1");
+    let h = headings.next()?;
+    let p = super::next_element(h)?;
+    if url.is_empty()
+        || headings.next().is_some()
+        || p.value().name() != "p"
+        || !named(p, "lead")
+        || p.child_elements().next().is_some()
+        || embedded::conflicting_url(root, url)
+    {
+        return None;
+    }
+    let main = p
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|n| n.value().name() == "main")?;
+    let shell = main.parent().and_then(ElementRef::wrap)?;
+    if !named(shell, "menu-content")
+        || shell.value().name() != "div"
+        || !shell
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|v| v.value().name() == "body")
+        || h.ancestors()
+            .filter_map(ElementRef::wrap)
+            .chain([h, p])
+            .any(|n| {
+                if inactive_control(n) || named(n, "fade-text") || named(n, "limited_summary") {
+                    return true;
+                }
+                if n == shell {
+                    super::unrelated_detail(n)
+                        || embedded::conflicting_region(n, url)
+                        || n.attr("role").is_some()
+                        || n.value()
+                            .classes()
+                            .any(|c| c != "menu-content" && super::NOISE.is_match(c))
+                } else {
+                    contested(n, url)
+                }
+            })
+    {
+        return None;
+    }
+    let text = normalize(&p.text().collect::<String>());
+    let headline = super::visible_heading(h, &HashSet::new());
+    (text.chars().nth(49).is_some()
+        && !headline.is_empty()
+        && embedded::unique_meta(root, url, "description")? == text
+        && super::article_declaration(p, |item| {
+            // Only the page-level subscription flag is expected. Any other
+            // disputed publication state rules out recovery.
+            let mut publication = item.clone();
+            if let Some(fields) = publication.as_object_mut() {
+                fields.remove("isAccessibleForFree");
+            }
+            item["isAccessibleForFree"] == false
+                && !embedded::disputed_state(&publication)
+                && item.get("hasPart").is_none()
+                && item["mainEntityOfPage"]["@id"] == url
+                && item["headline"] == headline
+                && item["description"] == text
+        }) == Some(true))
+    .then_some(text)
 }

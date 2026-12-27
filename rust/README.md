@@ -282,6 +282,20 @@ When the main pane shows only a loading indicator and its translated
 label, keep the body empty so the caller can retry. Check both cases with
 `cargo test --locked --test staged_story --test standalone_widgets`.
 
+R29U treats a complete signup request or disclosure as an empty result
+when every paragraph is a notice. Quoting an invitation or placing one
+next to a short report keeps the facts available for downstream scoring.
+The supported phrases are deliberately limited. Unknown text can still
+reach the caller. A menu label on an outer layout can enclose the real
+article, and bold figures split into separate blocks can belong to a
+single sentence. On subscription pages preserve a corroborated visible
+lead and leave a retry available for a signup screen alone.
+
+```sh
+cargo test --locked --test standalone_widgets --test public_lead \
+  --test promotional_tails --test editorial_columns --test fragmented_paragraphs
+```
+
 ## Offline verification
 
 From the repository root with the extension and Python dependencies installed:

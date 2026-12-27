@@ -1275,7 +1275,7 @@ fn editorial_columns(e: ElementRef, token: &str) -> bool {
     }
     if !matches!(
         token,
-        "row-column-menu-left" | "ad-cover-content" | "ads_parent"
+        "row-column-menu-left" | "ad-cover-content" | "ads_parent" | "close-menu-container"
     ) || id_or_class(e).any(|v| RESTRICTED.is_match(v))
         || article_access(e, None) == Some(false)
     {
@@ -1286,6 +1286,25 @@ fn editorial_columns(e: ElementRef, token: &str) -> bool {
             e.child_elements().any(|c| c.value().name() == "aside")
                 && e.child_elements().any(|c| {
                     c.value().name() == "section" && named(c, "it-page-sections-container")
+                })
+        }
+        // The page itself can dismiss a menu. Keep the menu filtered unless
+        // the wrapper is at the page root and encloses a public article.
+        "close-menu-container" => {
+            e.parent()
+                .and_then(ElementRef::wrap)
+                .is_some_and(|p| p.value().name() == "body")
+                && e.child_elements().any(|m| {
+                    m.value().name() == "main"
+                        && m.descendent_elements().any(|h| h.value().name() == "h1")
+                        && m.descendent_elements()
+                            .any(|a| a.value().name() == "article")
+                })
+                && !e.descendants().filter_map(ElementRef::wrap).any(|n| {
+                    let attrs = visibility_attrs(n);
+                    attrs.inert
+                        || restricted_region(n)
+                        || attrs.access_flag && noneditorial_attributes(n)
                 })
         }
         "ad-cover-content" | "ads_parent" => {
@@ -3254,6 +3273,7 @@ struct Block {
     unlinked_bytes: usize,
     heading_tag: bool,
     paragraph_tag: bool,
+    fragmented: bool,
     list_item: bool,
     linked_heading: bool,
     sentence_before_link: bool,
@@ -3339,7 +3359,7 @@ fn finish(b: &mut Block, parents: &[Block], words: &Words, passages: &mut Vec<Pa
     if b.paragraph_tag
         && linked > 0
         && (text.starts_with("Abonnieren Sie unsere ") || text.starts_with("Subscribe to our "))
-        && text.to_ascii_lowercase().contains("newsletter")
+        && notice_only(&text)
     {
         return;
     }
@@ -8301,7 +8321,9 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     let doc = Html::parse_document(html);
     let recovery_blocked = std::cell::LazyCell::new(|| recovery_locked(&doc, html));
     let embedded_blocked = std::cell::LazyCell::new(|| embedded_restricted(&doc, html));
-    let mut article = parse_document(&doc, url, language, &HashSet::new(), false);
+    let mut article = parse_page(&doc, url, language, &HashSet::new(), false, &|| {
+        !*recovery_blocked && !*embedded_blocked
+    });
     // An explicit preview slot holds public paragraphs. Keep other templates
     // inert, and stop at any non-paragraph element such as the signup card.
     if article.text.len() < 800
@@ -9085,6 +9107,12 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         if let Some(text) = public_previews::dispatch(&doc, url, &article.title) {
             article.text = text;
         }
+    }
+    if !article.text.is_empty()
+        && markers.is_accessible_for_free
+        && (html.contains("paywall-content-fallback") || html.contains("summary_fader"))
+    {
+        public_previews::subscription_notice(&doc, url, &mut article.text);
     }
     disclaimer::strip(&doc, &mut article.text, || {
         *recovery_blocked || *embedded_blocked
@@ -10561,21 +10589,51 @@ fn loading_screen(doc: &Html, text: &str) -> bool {
         && normalize(&main.text().collect::<String>()) == text
 }
 
-// The caller retries an empty body. Recognize complete notices only after
-// selection so that even a one-line report beside a notice survives.
+// The caller retries an empty body. Never reject a story because it contains
+// a notice. Every paragraph in the selected text must itself be a notice.
 fn notice_only(text: &str) -> bool {
     if text.is_empty() || text.len() > 512 {
         return false;
     }
     static NOTICE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)\A(?:",
-            r"(?:sign up for|subscribe to) (?:our |the )?(?:daily |weekly |email )?newsletter",
+        // Require a complete request or disclaimer, including its ending.
+        // A feed's language setting can differ from the actual page.
+        const SIGNUP: &str = concat!(
+            r"(?:sign up (?:for|to(?: receive)?)|subscribe to|get|join) (?:our |the )?(?:free )?(?:daily |weekly |email )?newsletters?",
+            r"(?: to (?:get|receive) the latest (?:market )?news(?: delivered (?:straight )?to your inbox)?)?",
             r"|subscribe to receive (?:these )?updates in your inbox(?: every morning)?",
-            r"|(?:disclaimer: )?(?:(?:this (?:article|information)|all information provided) is for (?:informational|educational) purposes only(?: and|\. this) |this (?:information |article )?)",
-            r"(?:is not|does not constitute) (?:financial|investment) advice",
-            r")[.!]?\z"
-        )).unwrap()
+            r"|(?:subscribe|sign up) now",
+            r"|abonnieren sie unsere (?:IT-)?newsletter(?: und verpassen sie keine aktuellen nachrichten(?: aus der branche)?)?",
+            r"|abonnez-vous à notre newsletter",
+            r"|suscríbete a nuestro boletín(?: gratuito)?(?: para recibir las últimas noticias(?: de los mercados)?(?: en tu correo electrónico)?)?",
+            r"|assine nossa newsletter(?: gratuita)?(?: e receba as principais notícias(?: do mercado)?(?: no seu e-mail)?)?",
+            r"|(?:無料の)?メールマガジンに登録(?:する|して、(?:毎朝)?最新の(?:金融市場)?ニュースを受け取りましょう)",
+            r"|(?:무료 )?뉴스레터를 구독(?:하세요|하고 (?:매일 아침 )?최신 (?:금융 시장 )?소식을 이메일로 받아보세요)",
+            r"|订阅我们的(?:免费)?(?:电子报|新闻简报)(?:，(?:每天早晨)?在您的邮箱中接收最新的(?:金融市场)?资讯)?",
+        );
+        const PURPOSE: &str = concat!(
+            r"(?:(?:this (?:article|information|material)|the content|all information provided) is (?:(?:intended|provided) )?)?",
+            r"for (?:informational|educational) purposes only",
+        );
+        const ADVICE: &str = r"(?:is not|does not constitute|should not be considered) (?:financial|investment) advice";
+        const OPINION: &str = concat!(
+            r"nothing in this article constitutes (?:financial|investment) advice",
+            r"|the views expressed (?:here |in this article )?are those of the author",
+        );
+        const TRANSLATIONS: &str = concat!(
+            r"(?:esta información se ofrece únicamente con fines informativos y )?no constituye asesoramiento financiero",
+            r"|(?:este conteúdo tem caráter exclusivamente informativo e )?não constitui recomendação de investimento",
+            r"|(?:본 자료는 정보 제공만을 목적으로 하며 |금융상품에 대한 )?투자 (?:권유나 투자 )?조언을 구성하지 않습니다",
+            r"|(?:本資料は情報提供のみを目的としており、)?(?:特定の)?金融商品の売買を推奨するものではありません",
+            r"|(?:(?:本文|本资料)仅供参考，)?不构成(?:任何)?投资建议",
+        );
+        let disclosure = format!(
+            r"(?:disclaimer: )?(?:{PURPOSE}(?:(?: and|\. this) {ADVICE})?|this (?:information |article |material )?{ADVICE}|{OPINION})"
+        );
+        Regex::new(&format!(
+            r"(?i)\A(?:{SIGNUP}|{disclosure}|{TRANSLATIONS})[.!。！]?\z"
+        ))
+        .unwrap()
     });
     text.split("\n\n")
         .all(|line| standalone_widget(line) || NOTICE.is_match(line))
@@ -11763,6 +11821,17 @@ fn parse_document(
     segments: &HashSet<&str>,
     retry: bool,
 ) -> Article {
+    parse_page(doc, url, language, segments, retry, &|| false)
+}
+
+fn parse_page(
+    doc: &Html,
+    url: &str,
+    language: &str,
+    segments: &HashSet<&str>,
+    retry: bool,
+    allow_runs: &dyn Fn() -> bool,
+) -> Article {
     let root = doc.root_element();
     let meta_lang = metadata_language(root);
     let lang = if language.is_empty() {
@@ -12196,6 +12265,7 @@ fn parse_document(
                                 }
                             }
                         }
+                        "div" if blocks.last().is_some_and(|b| b.fragmented) => {}
                         "body" | "main" | "article" | "section" | "div" | "p" | "blockquote"
                         | "aside" | "footer" | "form" | "li" | "h2" | "h3" | "h4" | "h5" | "h6"
                         | "pre" | "figcaption" | "strong" | "small" | "span" | "table"
@@ -12353,7 +12423,14 @@ fn parse_document(
                                 })
                                 .map(|id| *split_articles.entry(id).or_insert(n.id()))
                                 .or(section);
+                            let fragmented = tag == "div"
+                                && e.attr("class") == Some("paragraph")
+                                && !h1.is_empty()
+                                && title.split(" | ").next() == Some(&h1)
+                                && report_outline::fragmented_paragraph(e, &headings, url)
+                                && allow_runs();
                             blocks.push(Block {
+                                fragmented,
                                 chart_row,
                                 caption,
                                 id: n.id(),
@@ -12361,7 +12438,7 @@ fn parse_document(
                                 linked: 0,
                                 unlinked_bytes: 0,
                                 heading_tag: heading_tag(tag),
-                                paragraph_tag: matches!(tag, "p" | "summary"),
+                                paragraph_tag: fragmented || matches!(tag, "p" | "summary"),
                                 list_item: tag == "li",
                                 linked_heading: heading_tag(tag)
                                     && e.parent()
@@ -12436,7 +12513,8 @@ fn parse_document(
                                         && e.parent()
                                             .and_then(ElementRef::wrap)
                                             .is_some_and(|p| named(p, "c-cuerpo"))),
-                                paragraph: pullquote
+                                paragraph: fragmented
+                                    || pullquote
                                     || (tag == "div"
                                         && e.attr("class") == Some("pictext")
                                         && e.prev_siblings()
@@ -12470,7 +12548,11 @@ fn parse_document(
                     // Keep short cells between scored story passages, even with
                     // nested formatting. Reset on flush so later labels stay out.
                     b.table_text |= cell.is_some() && !t.trim().is_empty();
-                    b.text.push_text(t, n, b.id);
+                    if b.fragmented {
+                        b.text.push_run(t);
+                    } else {
+                        b.text.push_text(t, n, b.id);
+                    }
                     if let Some(&(_, emphasized_link)) = links.last() {
                         b.linked_heading |= b.paragraph
                             && !t.trim().is_empty()
