@@ -101,3 +101,62 @@ pub(super) fn section_key(doc: &super::Html, panel: ElementRef) -> Option<super:
         && super::open_graph(doc.root_element(), "og:type") == Some("article"))
     .then_some(first.id())
 }
+
+// A long feature may wrap every paragraph and crosshead in its own panel.
+// Group only the column following the headline, never the next section.
+pub(super) fn feature_column(column: ElementRef, block: &str) -> bool {
+    let Some(section) = column
+        .ancestors()
+        .take(4)
+        .filter_map(ElementRef::wrap)
+        .find(|n| n.value().name() == "section")
+    else {
+        return false;
+    };
+    let Some(top) = section.prev_siblings().find_map(ElementRef::wrap) else {
+        return false;
+    };
+    if top.value().name() != "section"
+        || super::unrelated_detail(top)
+        || !top
+            .descendent_elements()
+            .take(128)
+            .any(|n| n.value().name() == "h1" && !super::unrelated_detail(n))
+    {
+        return false;
+    }
+    let item = format!("{block}__item");
+    let mut paragraphs = 0;
+    let mut headings = 0;
+    for row in column.child_elements() {
+        let mut children = row.child_elements();
+        let Some(panel) = children.next().filter(|p| named(*p, &item)) else {
+            return false;
+        };
+        if children.next().is_some() {
+            return false;
+        }
+        for node in panel.child_elements().flat_map(|e| e.child_elements()) {
+            match node.value().name() {
+                "p" => paragraphs += 1,
+                "h2" if node.child_elements().next().is_none() => headings += 1,
+                "article" | "h1" | "h2" | "a" => return false,
+                _ => (),
+            }
+        }
+    }
+    // Leave disputed copy to ordinary scoring. Already hidden widgets and
+    // inline links must not prevent the surrounding story from joining.
+    let empty = Default::default();
+    headings >= 2
+        && paragraphs >= 2
+        && !column
+            .descendent_elements()
+            .chain(column.ancestors().filter_map(ElementRef::wrap))
+            .any(|n| {
+                (super::restricted_region(n)
+                    || super::embedded::conflicting_labels(n, "")
+                    || super::unrelated_detail(n))
+                    && !super::hidden(n, true, &empty, false, false)
+            })
+}

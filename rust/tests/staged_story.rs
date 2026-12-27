@@ -83,3 +83,73 @@ fn a_conflicting_outline_or_section_keeps_panels_separate() {
         assert!(!(text.contains(A) && text.contains(D)), "{text}");
     }
 }
+
+fn feature_column() -> String {
+    let panel = |body: &str| {
+        format!(
+            "<div class='feature__row'><div class='feature__item'><div>{body}</div></div></div>"
+        )
+    };
+    format!("<main><section><h1>Public spending plans</h1></section>
+        <section><div class='feature'><div><div class='feature__content'>
+        {}{}{}{}{}{}{}
+        </div></div></div></section>
+        <section><h2>Other stories</h2><p>Local weather is improving after a spell of very heavy rain last week.</p></section></main>",
+        panel(&format!("<p>{A}</p>")),panel("<h2>Rural demand</h2>"),
+        panel("<figure><img src='farms.jpg'></figure>"),panel(&format!("<p>{B}</p>")),
+        panel("<h2>Transport investment</h2>"),
+        panel(&format!("<p>{C}</p>")),panel(&format!("<p>{D}</p>")))
+}
+
+#[test]
+fn split_feature_keeps_visible_sections_but_not_neighboring_stories() {
+    let page = feature_column();
+    let text = parse(&page, "en").text;
+    for detail in [A, "Rural demand", B, "Transport investment", C, D] {
+        assert!(text.contains(detail), "{detail}: {text}");
+    }
+    assert!(!text.contains("Local weather"));
+    for attr in [
+        "hidden",
+        "aria-hidden='true'",
+        "data-access='paid'",
+        "class='related'",
+    ] {
+        let variant = page.replace(&format!("<div><p>{B}"), &format!("<div {attr}><p>{B}"));
+        let text = parse(&variant, "en").text;
+        assert!(
+            text.contains(A) && text.contains(D) && !text.contains(B),
+            "{attr} {text}"
+        );
+    }
+}
+
+#[test]
+fn separate_cards_do_not_become_one_feature() {
+    let page = feature_column();
+    for variant in [
+        page.replace("<h1>Public spending plans</h1>", "<h2>Other stories</h2>"),
+        page.replace("<h1>", "<h1 hidden>"),
+        page.replace("feature__item", "other__item"),
+        page.replace("<h2>", "<h2><a href='/other'>")
+            .replace("</h2>", "</a></h2>"),
+    ] {
+        let text = parse(&variant, "en").text;
+        assert!(!(text.contains(A) && text.contains(D)), "{text}");
+    }
+}
+
+#[test]
+fn disputed_panels_do_not_extend_a_feature() {
+    let page = feature_column();
+    for attr in [
+        "data-private='true'",
+        "data-status='deleted'",
+        "role='complementary'",
+        "class='paywall'",
+    ] {
+        let html = page.replace(&format!("<p>{B}"), &format!("<p {attr}>{B}"));
+        let text = parse(&html, "en").text;
+        assert!(!text.contains(B), "{attr} {text}");
+    }
+}

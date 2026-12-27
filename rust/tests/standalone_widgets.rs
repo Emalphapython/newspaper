@@ -114,3 +114,61 @@ fn a_report_about_a_notice_is_still_news() {
         );
     }
 }
+
+#[test]
+fn spinner_only_leaves_retry_available_in_every_language() {
+    const URL: &str = "https://news.example/report/7";
+    let api = "<link rel='alternate' type='application/json' href='/wp-json/wp/v2/posts/7'>";
+    for (language, label) in [
+        ("ar", "جاري تحميل بيانات السهم (QNBE)..."),
+        ("en", "Loading current share prices for QNBE..."),
+        ("ja", "現在、最新の株価を読み込んでいます…"),
+        ("ur", "اسٹاک کا ڈیٹا لوڈ ہو رہا ہے..."),
+    ] {
+        let widget = format!("<div><div class='panel-state-spinner'></div><h3>{label}</h3></div>");
+        let page = format!("{api}<main><div>{widget}</div></main>");
+        let parsed = emalpha_newspaper::inspect(&page, URL, language);
+        assert!(parsed.article.text.is_empty(), "{label}");
+        assert_eq!(parsed.links, ["https://news.example/wp-json/wp/v2/posts/7"]);
+        let news = format!("{api}<main>{widget}<article><p>{REPORT}</p></article></main>");
+        let full = emalpha_newspaper::inspect(&news, URL, language);
+        assert!(
+            full.article.text.contains(REPORT),
+            "{language} {:?}",
+            full.article.text
+        );
+        assert!(full.links.is_empty());
+    }
+}
+
+#[test]
+fn an_ellipsis_or_a_spinner_elsewhere_is_not_a_loading_screen() {
+    let story = "The board voted to raise its offer to $21 a share...";
+    let bare = format!("<main><div><h3>{story}</h3></div></main>");
+    for input in [
+        bare.clone(),
+        format!("<aside><div class='spinner'></div></aside>{bare}"),
+        bare.replace("<h3>", "<div class='spinner'></div><h3>"),
+        format!(
+            "<main><article><div class='player-spinner'></div><h3>{story}</h3></article></main>"
+        ),
+        format!(
+            "<main><article><div class='loading-spinner'></div><h3>{story}</h3></article></main>"
+        ),
+        bare.replace("<h3>", "<div class='spinner' hidden></div><h3>"),
+        bare.replace("<h3>", "<div class='spinner'></div><p>")
+            .replace("</h3>", "</p>"),
+        bare.replace("<h3>", "<div class='spinner'></div><h3>")
+            .replace("...", "."),
+    ] {
+        let text = parse(&input, "en").text;
+        assert_eq!(
+            text,
+            if input.contains("...") {
+                story.to_string()
+            } else {
+                story.replace("...", ".")
+            }
+        );
+    }
+}

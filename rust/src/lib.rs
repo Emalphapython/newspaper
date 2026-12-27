@@ -9124,6 +9124,9 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         || challenge
         || notice_only(&article.text)
         || interstitial(&article.text)
+        || (article.text.ends_with("...") || article.text.ends_with('…'))
+            && html.contains("spinner")
+            && loading_screen(&doc, &article.text)
         || breadcrumb_only(&doc, &article.text)
     {
         article.text.clear();
@@ -10527,6 +10530,37 @@ fn comment_notice(text: &str) -> bool {
         && text.ends_with("评论内容只代表网友个人观点，与本网站立场无关。")
 }
 
+// Loading labels are translated, and an ellipsis alone can be a headline.
+// Only reject the label when the main pane contains nothing else.
+fn loading_screen(doc: &Html, text: &str) -> bool {
+    let mut panes = doc
+        .root_element()
+        .descendent_elements()
+        .filter(|e| e.value().name() == "main");
+    let Some(main) = panes.next() else {
+        return false;
+    };
+    panes.next().is_none()
+        && main.descendent_elements().any(|node| {
+            node.value().classes().any(|c| {
+                c.ends_with("-spinner")
+                    && c.split('-')
+                        .any(|part| matches!(part, "state" | "loading" | "status"))
+            }) && !node
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|e| e.value().name() == "article" || article_body(e))
+                && !unrelated_detail(node)
+                && node.text().all(|s| s.trim().is_empty())
+                && next_element(node).is_some_and(|label| {
+                    heading_tag(label.value().name())
+                        && !unrelated_detail(label)
+                        && normalize(&label.text().collect::<String>()) == text
+                })
+        })
+        && normalize(&main.text().collect::<String>()) == text
+}
+
 // The caller retries an empty body. Recognize complete notices only after
 // selection so that even a one-line report beside a notice survives.
 fn notice_only(text: &str) -> bool {
@@ -11083,6 +11117,11 @@ fn grouped_article_body(e: ElementRef) -> bool {
     // The editor can split a single report across layout panels. Score
     // these together so a long list or one answer cannot displace the rest.
     if let Some(class) = e.attr("class") {
+        if let Some(block) = class.strip_suffix("__content") {
+            if report_outline::feature_column(e, block) {
+                return true;
+            }
+        }
         if class == "cmp-container"
             && e.parent()
                 .and_then(ElementRef::wrap)
