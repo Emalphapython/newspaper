@@ -71,17 +71,21 @@ pub(super) fn article_conflict(e: ElementRef, url: &str) -> bool {
         })
 }
 
+pub(super) fn comment_markup(e: ElementRef) -> bool {
+    super::has_itemprop(e, "comment")
+        || e.attr("itemtype").is_some_and(|s| {
+            s.split_ascii_whitespace()
+                .any(|t| t.ends_with("/Comment") || t.ends_with("/UserComments"))
+        })
+}
+
 // Only the post wrapper itself may bear the ambiguous class.
 fn excluded_from_post(e: ElementRef, body: ElementRef, url: &str) -> bool {
     static DISCUSSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)(?:^|[-_])(?:(?:comments?|repl(?:y|ies))(?:list|thread)?|user[-_]response|metadata|sidebar)(?:$|[-_])").unwrap()
     });
     uncertain_source(e, url)
-        || super::has_itemprop(e, "comment")
-        || e.attr("itemtype").is_some_and(|s| {
-            s.split_ascii_whitespace()
-                .any(|t| t.ends_with("/Comment") || t.ends_with("/UserComments"))
-        })
+        || comment_markup(e)
         || (!matches!(e.value().name(), "html" | "body")
             && super::id_or_class(e)
                 .flat_map(str::split_ascii_whitespace)

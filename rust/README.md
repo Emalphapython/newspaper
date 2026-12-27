@@ -85,6 +85,15 @@ can also supply the day when the numeric filename repeats that date. The ID
 does not supply a time of day. Numeric offsets are
 preserved. Ambiguous abbreviations such as IST produce a local time without an offset.
 
+For a nonempty story with a URL and a matching heading, a single visible
+article clock can fill a missing publication time when separate publication
+metadata confirms the same instant. An existing UTC result can change its
+displayed calendar day only when both the article clock and its own
+structured publication record agree on a local timestamp for that instant.
+This matters to callers that compare local dates. The parser never applies
+the machine's time zone. The raw candidate list stays in its original order.
+Run `cargo test --locked --test publisher_clock` for rollover and conflict cases.
+
 ## Recovering an empty or clipped article offline
 
 `parse_with_url` can recover a missing body from a Next.js primary record,

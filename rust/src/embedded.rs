@@ -160,18 +160,49 @@ fn article_record<T>(
 // A missing article record leaves the visible page as evidence. A conflicting
 // article record cannot be treated as missing, even if the page title matches.
 pub(super) fn matching_report(doc: &Html, name: &str, url: &str) -> ArticleRecord<Option<String>> {
-    let same_page = |v: &str| {
-        v == url
-            || (!url.is_empty()
-                && !url.contains(['?', '#'])
-                && v.trim_end_matches('/') == url.trim_end_matches('/'))
-    };
+    matching_article(doc, name, url, "headline", |item, _| {
+        Some(item["articleBody"].as_str().map(str::to_owned))
+    })
+}
+
+// Check even records that omit the headline. A second timestamped story
+// on the page makes a clock ambiguous. Require an explicit page address.
+pub(super) fn matching_publication(doc: &Html, name: &str, url: &str) -> ArticleRecord<String> {
+    matching_article(doc, name, url, "Article", |item, addressed| {
+        if !addressed {
+            return None;
+        }
+        if let Some(id) = item.get("@id") {
+            let address = id.as_str()?.split('#').next()?;
+            if !same_article_address(url, address) {
+                return None;
+            }
+        }
+        item["datePublished"].as_str().map(str::to_owned)
+    })
+}
+
+fn same_article_address(url: &str, address: &str) -> bool {
+    address == url
+        || (!url.is_empty()
+            && !url.contains(['?', '#'])
+            && address.trim_end_matches('/') == url.trim_end_matches('/'))
+}
+
+fn matching_article<T>(
+    doc: &Html,
+    name: &str,
+    url: &str,
+    filter: &str,
+    read: impl Fn(&serde_json::Value, bool) -> Option<T>,
+) -> ArticleRecord<T> {
+    let same_page = |v: &str| same_article_address(url, v);
     let root = doc.root_element();
     let address = super::open_graph(root, "og:url").unwrap_or(url);
     if !same_page(address) || conflicting_url_with_alias(root, address, same_page) {
         return ArticleRecord::Conflict;
     }
-    article_record(doc, "headline", |item| {
+    article_record(doc, filter, |item| {
         let page = &item["mainEntityOfPage"];
         let addresses = [
             item.get("url"),
@@ -190,7 +221,7 @@ pub(super) fn matching_report(doc: &Html, name: &str, url: &str) -> ArticleRecor
         {
             return None;
         }
-        Some(item["articleBody"].as_str().map(str::to_owned))
+        read(item, addresses.iter().any(Option::is_some))
     })
 }
 

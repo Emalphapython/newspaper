@@ -9179,6 +9179,13 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     if let Some(raw) = recovered_publication {
         fill_publication(&mut article, raw);
     }
+    // The caller uses the local calendar day. Leave the fork's raw candidate
+    // list and all body-selection decisions independent of this final check.
+    if markers.time_element && markers.publication && !article.text.is_empty() {
+        if let Some(stamp) = date::corroborated_publication(&doc, url, &article) {
+            article.publish_date = Some(stamp);
+        }
+    }
     if let Some(links) = links {
         if article.text.is_empty() && !challenge && !offer_only && !*embedded_blocked {
             *links = article_links::discover_in(&doc, html, url);
