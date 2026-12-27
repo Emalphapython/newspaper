@@ -3900,7 +3900,7 @@ fn excluded_caption(label: ElementRef) -> bool {
     found
 }
 
-fn anchored_photos(doc: &Html, body: &mut String) {
+fn anchored_photos(doc: &Html, url: &str, title: &str, body: &mut String) {
     static LABELS: LazyLock<scraper::Selector> = LazyLock::new(|| {
         scraper::Selector::parse("figure > figcaption, .caption > figcaption:first-child, .fr-img-wrap > .fr-inner, figure .ImageCaption").unwrap()
     });
@@ -4004,7 +4004,15 @@ fn anchored_photos(doc: &Html, body: &mut String) {
         } else {
             next_element(media)
         };
-        let Some(anchor) = anchor else { continue };
+        let Some(anchor) = anchor else {
+            if let Some(prose) = anchored_lines::header_report(doc, url, title, body, media, &text)
+            {
+                // Keep the caption with its lead. This preserves the original
+                // paragraphs for consumers that select an opening excerpt.
+                body.insert_str(0, &format!("{prose}\n"));
+            }
+            continue;
+        };
         if noneditorial(anchor)
             || !(anchor.value().name() == "p"
                 || title_confirmed && named(anchor, "text_editor_paragraph"))
@@ -8864,7 +8872,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         }
     }
     if article.text.len() >= 45 && (markers.figcaption_tag || markers.image_caption) {
-        anchored_photos(&doc, &mut article.text);
+        anchored_photos(&doc, url, &article.title, &mut article.text);
     }
     if !article.text.is_empty() && markers.editorial_photos {
         editorial_photos(&doc, &mut article.text);
@@ -10527,6 +10535,13 @@ fn filtered_text(e: ElementRef, excluded: impl Fn(ElementRef) -> bool) -> String
 fn placeholder_credit(doc: &Html, text: &str) -> bool {
     if text.len() > 256 || text.contains('\n') {
         return false;
+    }
+    if text.starts_with('©') {
+        return doc.root_element().descendent_elements().any(|e| {
+            e.value().name() == "figcaption"
+                && has_itemprop(e, "creditText")
+                && normalize(&e.text().collect::<String>()) == text
+        });
     }
     let Some((label, credit)) = text.split_once('|') else {
         return false;
