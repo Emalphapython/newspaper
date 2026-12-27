@@ -1,4 +1,4 @@
-use emalpha_newspaper::parse;
+use emalpha_newspaper::{parse, parse_with_url};
 const TITLE: &str = "Bank lowers its rates on Monday";
 const A: &str = "The central bank has lowered its benchmark rate by half a point to three percent.";
 const B: &str = "The change will take effect in the first quarter and affect all new loans.";
@@ -80,6 +80,178 @@ fn a_longer_unlabelled_story_must_not_take_the_page_headline() {
         );
         assert_eq!(story.text, format!("{A}\n\n{B}"));
         assert_eq!(story.title, TITLE);
+    }
+}
+
+const STORY_URL: &str = "https://daily.example/loans";
+
+fn competing_posts(suffix: &str, address: &str, stamped: bool, reverse: bool) -> String {
+    let time = if stamped {
+        "<time datetime='2026-11-30'>Today</time>"
+    } else {
+        ""
+    };
+    let head = format!(
+        "<title>{TITLE}{suffix}</title><meta property='og:title' content='{TITLE}{suffix}'>
+         <meta property='og:site_name' content='Daily Journal'>
+         <meta property='og:url' content='{address}'><link rel='canonical' href='{address}'>"
+    );
+    let target =
+        format!("<article><header><h1>{TITLE}</h1>{time}</header><p>{A}</p><p>{B}</p></article>");
+    let sport = next_report().replace(
+        "<article>",
+        &format!("<article><h2><a href='/sports'>Team secures new contract</a></h2>{time}"),
+    );
+    let more = format!("<article><h2><a href='/weather'>Rain ahead</a></h2>{time}<p>Rain is forecast.</p></article>");
+    if reverse {
+        format!("{head}<main>{sport}{target}{more}</main>")
+    } else {
+        format!("{head}<main>{target}{more}{sport}</main>")
+    }
+}
+
+#[test]
+fn timestamps_on_separate_posts_are_not_live_updates() {
+    for reverse in [false, true] {
+        let html = competing_posts("", STORY_URL, true, reverse);
+        assert_eq!(
+            parse_with_url(&html, STORY_URL, "en").text,
+            format!("{A}\n\n{B}")
+        );
+    }
+}
+
+#[test]
+fn a_publishers_internal_id_does_not_cancel_an_exact_headline() {
+    for timed in [false, true] {
+        let page = competing_posts("", STORY_URL, timed, false);
+        for attr in ["data-article-id", "data-story-id", "data-post-id"] {
+            let html = page.replacen("<article>", &format!("<article {attr}='123'>"), 1);
+            assert_eq!(
+                parse_with_url(&html, STORY_URL, "en").text,
+                format!("{A}\n\n{B}"),
+                "{attr}, timed={timed}"
+            );
+            for conflict in [
+                "data-page-url='/sports'",
+                "data-private='true'",
+                "data-reply-id='44'",
+                "class='related'",
+            ] {
+                let foreign = html.replacen("<article ", &format!("<article {conflict} "), 1);
+                assert!(
+                    parse_with_url(&foreign, STORY_URL, "en")
+                        .text
+                        .contains(DISTRACTOR),
+                    "{attr} {conflict}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn conflicting_date_does_not_transfer_the_headline_to_a_sibling() {
+    let page = competing_posts(" - Daily Journal", STORY_URL, true, false).replacen(
+        "datetime='2026-11-30'",
+        "datetime='2024-01-12'",
+        1,
+    );
+    let html = format!(
+        "<meta property='article:published_time' content='2026-11-30'>
+         <meta property='og:description' content='{A}'>{page}"
+    );
+    let story = parse_with_url(&html, STORY_URL, "en");
+    assert_eq!(story.title, TITLE);
+    assert_eq!(story.text, format!("{A}\n\n{B}"));
+}
+
+#[test]
+fn publisher_brand_and_permalink_slash_preserve_the_article_owner() {
+    let slash = format!("{STORY_URL}/");
+    for (suffix, address, request, timed) in [
+        (" - Daily Journal", STORY_URL, STORY_URL, false),
+        ("", slash.as_str(), STORY_URL, false),
+        (" - Daily Journal", slash.as_str(), STORY_URL, true),
+        (" - Daily Journal", STORY_URL, slash.as_str(), true),
+    ] {
+        for reverse in [false, true] {
+            let html = competing_posts(suffix, address, timed, reverse);
+            let article = parse_with_url(&html, request, "en");
+            assert_eq!(article.text, format!("{A}\n\n{B}"), "{address} {suffix}");
+            assert_eq!(article.title, TITLE);
+        }
+    }
+}
+
+#[test]
+fn a_brand_cannot_hide_a_conflicting_headline_or_a_different_address() {
+    let html = competing_posts(" - Daily Journal", STORY_URL, true, false);
+    for page in [
+        html.replace("content='Daily Journal'", "content='Another Journal'"),
+        html.replace(" - Daily Journal", " - policy outlook"),
+        html.replace("href='https://daily.example/loans'", "href='/markets'"),
+        html.replace(STORY_URL, "https://other.example/loans/"),
+        html.replace(STORY_URL, "https://daily.example/loans/?issue=2"),
+        html.replace(
+            "<article><header>",
+            "<article data-page-url='/other'><header>",
+        ),
+        html.replace("<article><header>", "<article class='related'><header>"),
+        html.replace("<h1>", "<h1><a href='/other'>")
+            .replace("</h1>", "</a></h1>"),
+        html.replace("<h1>", "<h1 hidden>"),
+        html.replace("<main>", &format!("<main><h1>{TITLE}</h1>")),
+    ] {
+        assert!(
+            parse_with_url(&page, STORY_URL, "en")
+                .text
+                .contains(DISTRACTOR),
+            "{page}"
+        );
+    }
+    let query = format!("{STORY_URL}?next=home");
+    let page = competing_posts(" - Daily Journal", &format!("{query}/"), true, false);
+    assert!(parse_with_url(&page, &query, "en")
+        .text
+        .contains(DISTRACTOR));
+}
+
+#[test]
+fn the_headline_must_introduce_this_body() {
+    let page = competing_posts(" - Daily Journal", STORY_URL, true, true);
+    let foreign = "<h2><a href='/other'>Other coverage</a></h2>";
+    for html in [
+        page.replace("</header>", &format!("</header>{foreign}")),
+        page.replace(&format!("<h1>{TITLE}</h1>"), "").replace(
+            &format!("<p>{B}</p>"),
+            &format!("<p>{B}</p><h1>{TITLE}</h1>"),
+        ),
+        page.replace("<h1>", "<figcaption><h1>")
+            .replace("</h1>", "</h1></figcaption>"),
+        page.replace("<h1>", "<section class='author-bio'><h1>")
+            .replace("</h1>", "</h1></section>"),
+        page.replace(&format!("<p>{B}</p>"), &format!("<p><img src='a'>{B}</p>")),
+        page.replace("href='/sports'", "href='/loans'"),
+        format!("<meta property='og:description' content=\"{DISTRACTOR}\">{page}"),
+    ] {
+        assert!(
+            parse_with_url(&html, STORY_URL, "en")
+                .text
+                .contains(DISTRACTOR),
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn a_permalink_on_the_headline_or_sidebar_does_not_change_the_owner() {
+    let page = competing_posts(" - Daily Journal", STORY_URL, true, false);
+    for html in [
+        page.replace("<h1>", "<h1><a href='/loans'>").replace("</h1>", "</a></h1>"),
+        format!("{page}<aside><article><h2><a href='{STORY_URL}'>{TITLE}</a></h2><p>{A}</p></article></aside>"),
+    ] {
+        assert_eq!(parse_with_url(&html, STORY_URL, "en").text,format!("{A}\n\n{B}"));
     }
 }
 

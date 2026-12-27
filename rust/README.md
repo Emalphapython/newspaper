@@ -316,6 +316,22 @@ reconstructed paragraphs from paired text. The original HTML is unavailable.
 cargo test --locked --test corroborated_post --test dashboard --test market --test quote_profiles
 ```
 
+R29W checks whether several timestamps form a live report. If they belong
+to separate stories, a matching headline can still identify the requested
+article ahead of a longer neighbor. Accept a publisher suffix only when
+the page declares that site name. An internal publishing ID on the article
+does not disqualify an exact headline. Allow a trailing slash on the permalink
+without changing a query value. A conflicting timestamp can reduce date
+confidence without making an unrelated story a better match.
+
+A region-specific ad setting on an outer section can surround a complete
+report. Keep the main column when the same layout owns the headline and
+article. Continue filtering individual ad slots and hidden panels.
+
+```sh
+cargo test --locked --test story_identity --test competing_panels --test inline_ad_layout
+```
+
 ## Offline verification
 
 From the repository root with the extension and Python dependencies installed:

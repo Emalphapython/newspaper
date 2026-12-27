@@ -6,6 +6,16 @@ pub(super) fn editorial(e: ElementRef, token: &str) -> bool {
     if e.value().name() == "div" {
         return article_grid(e, token) || story_column(e, token);
     }
+    if e.value().name() == "section" {
+        if let Some((base, region)) = token.split_once("--ads-") {
+            return !base.is_empty()
+                && named(e, base)
+                && !NOISE.is_match(base)
+                && (2..=4).contains(&region.len())
+                && region.bytes().all(|b| b.is_ascii_alphabetic())
+                && main_article(e, base).is_some();
+        }
+    }
     if !matches!(
         token,
         "article_inline_ad_target"
@@ -45,6 +55,36 @@ pub(super) fn editorial(e: ElementRef, token: &str) -> bool {
                 && p.id() != lead.id()
                 && p.text().flat_map(str::chars).nth(39).is_some()
         })
+}
+
+// A regional ad setting can apply to the page layout. Confirm the same
+// component owns the main column, visible headline and article. Leave
+// its individual slots and every other class to the usual filters.
+fn main_article(section: ElementRef, base: &str) -> Option<()> {
+    let wrapper = section
+        .child_elements()
+        .find(|n| n.value().name() == "div")?;
+    let main = wrapper
+        .child_elements()
+        .find(|n| n.value().name() == "main")?;
+    let mut children = main.child_elements();
+    let header = children.find(|n| n.value().name() == "header")?;
+    let title = header.child_elements().find(|n| n.value().name() == "h1")?;
+    let article = children.find(|n| n.value().name() == "article")?;
+    if !named(main, &format!("{base}__main"))
+        || !named(article, &format!("{base}__content"))
+        || !title.text().any(|t| !t.trim().is_empty())
+        || [section, wrapper, main, header, title, article]
+            .into_iter()
+            .any(|n| super::owner_layout::uncertain_source(n, ""))
+    {
+        return None;
+    }
+    article
+        .child_elements()
+        .filter(|e| e.value().name() == "p")
+        .nth(1)?;
+    Some(())
 }
 
 // Both the grid and its center column carry an ad placement name.

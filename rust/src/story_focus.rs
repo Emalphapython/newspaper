@@ -23,34 +23,71 @@ pub(super) fn page_article<'a>(
     if !articles.any(|id| id != first) {
         return None;
     }
-    let name = title.split(" | ").next()?;
+    let root = doc.root_element();
+    // A hyphen may be part of the actual headline. Strip a suffix only
+    // when it names the publisher, and keep the intact title as a match.
+    let full = title.split(" | ").next()?;
+    let branded = full.rsplit_once(" - ").filter(|(_, site)| {
+        !site.is_empty() && embedded::unique_meta(root, url, "og:site_name") == Some(*site)
+    });
+    let mut matches = headings.iter().filter_map(|h| {
+        let visible = visible_heading(*h, segments);
+        let name = if visible == full { full } else { branded?.0 };
+        (visible == name).then_some((*h, name))
+    });
+    let (h, name) = matches.next()?;
     name.chars().nth(11)?;
-    let mut matches = headings
-        .iter()
-        .filter(|h| visible_heading(**h, segments) == name);
-    let h = *matches.next()?;
-    if matches.next().is_some()
-        || h.descendants()
-            .filter_map(ElementRef::wrap)
-            .any(|e| e.value().name() == "a")
-    {
+    if matches.next().is_some() {
         return None;
     }
+    // Canonical permalinks can add a path slash. Never trim a query value.
+    let declared = open_graph(root, "og:url");
+    let address = declared
+        .filter(|og| {
+            !url.is_empty()
+                && !url.contains(['?', '#'])
+                && (og.strip_suffix('/') == Some(url) || url.strip_suffix('/') == Some(*og))
+        })
+        .unwrap_or(url);
+    let page = std::cell::LazyCell::new(|| url::Url::parse(address).ok());
+    let points_here = |a| {
+        page.as_ref()
+            .is_some_and(|p| linked_destination(p, a).is_some_and(|to| to == *p))
+    };
+    let mut links = h.descendent_elements().filter(|e| e.value().name() == "a");
+    if let Some(link) = links.next() {
+        if links.next().is_some()
+            || !points_here(link)
+            || declared != Some(address)
+            || visible_heading(link, segments) != name
+            || root
+                .descendent_elements()
+                .any(|e| e.value().name() == "base")
+        {
+            return None;
+        }
+    }
     let mut owner = None;
-    for e in h.ancestors().take(16).filter_map(ElementRef::wrap) {
+    for e in std::iter::once(h).chain(h.ancestors().take(16).filter_map(ElementRef::wrap)) {
+        let conflict = if e.value().name() == "article" && name == full {
+            owner_layout::article_conflict(e, address)
+        } else {
+            owner_layout::uncertain_source(e, address)
+        };
+        if conflict || named(e, "sidebar") || named(e, "author-bio") {
+            return None;
+        }
         match e.value().name() {
             "article" if owner.is_none() => owner = Some(e),
-            "article" | "aside" | "nav" | "a" | "footer" => return None,
+            "article" | "a" | "figure" | "figcaption" => return None,
             _ => {}
         }
     }
     let adjacent = owner.is_none();
     let owner = owner.or_else(|| next_element(h).filter(|e| e.value().name() == "article"))?;
-    if ["itemid", "data-page-url"]
-        .iter()
-        .filter_map(|attr| owner.attr(attr))
-        .any(|value| value != url)
-        || !url.is_empty() && embedded::conflicting_url(doc.root_element(), url)
+    if (adjacent && owner_layout::uncertain_source(owner, address))
+        || !url.is_empty()
+            && embedded::conflicting_url_with_alias(root, address, |link| link == url)
     {
         return None;
     }
@@ -62,41 +99,73 @@ pub(super) fn page_article<'a>(
             && p.text.chars().nth(39).is_some()
             && !p.text.ends_with("...")
             && !p.text.ends_with('…')
+            && doc.tree.get(p.id).is_some_and(|node| {
+                !node
+                    .descendants()
+                    .filter_map(ElementRef::wrap)
+                    .any(|e| matches!(e.value().name(), "img" | "figcaption"))
+            })
     });
     let lead = prose.next()?;
     let second = prose.find(|p| p.text != lead.text)?;
-    // A free-standing headline might introduce an index. Require its
-    // immediately following article to open with the published description.
-    if adjacent
-        && (open_graph(doc.root_element(), "og:description") != Some(lead.text.as_str())
-            || owner
-                .descendants()
-                .take_while(|n| n.id() != lead.id)
-                .filter_map(ElementRef::wrap)
-                .any(|e| {
-                    matches!(e.value().name(), "h1" | "p" | "a") || heading_tag(e.value().name())
-                }))
+    let description = open_graph(root, "og:description");
+    // A standalone heading needs independent evidence from its neighbor.
+    // Otherwise the headline must introduce the prose, not follow it.
+    let mut introduced = adjacent && description == Some(lead.text.as_str());
+    for e in owner
+        .descendent_elements()
+        .take_while(|n| n.id() != lead.id)
     {
+        let tag = e.value().name();
+        if adjacent && (matches!(tag, "h1" | "p" | "a") || heading_tag(tag))
+            || heading_tag(tag) && e.child_elements().any(|a| a.value().name() == "a")
+        {
+            return None;
+        }
+        introduced |= e == h;
+    }
+    if !introduced {
         return None;
     }
-    if doc
-        .root_element()
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .any(|e| {
-            e.value().name() == "meta"
-                && (e.attr("property") == Some("og:title") || e.attr("name") == Some("og:title"))
-                && e.attr("content")
-                    .is_some_and(|s| s.trim().split(" | ").next() != Some(name))
-        })
-    {
+    let sidebar = |e: ElementRef| {
+        e.ancestors()
+            .take(24)
+            .filter_map(ElementRef::wrap)
+            .any(|n| n.value().name() == "aside" || named(n, "sidebar"))
+    };
+    if root.descendants().filter_map(ElementRef::wrap).any(|e| {
+        if heading_tag(e.value().name())
+            && e.child_elements()
+                .any(|a| a.value().name() == "a" && points_here(a))
+        {
+            return !sidebar(e)
+                && e.ancestors()
+                    .take(24)
+                    .filter_map(ElementRef::wrap)
+                    .find(|n| n.value().name() == "article")
+                    .is_some_and(|n| n != owner);
+        }
+        e.value().name() == "meta"
+            && (e.attr("property") == Some("og:title") || e.attr("name") == Some("og:title"))
+            && e.attr("content").is_some_and(|s| {
+                let reported = s.trim().split(" | ").next();
+                reported != Some(name) && reported != Some(full)
+            })
+    }) {
         return None;
     }
     // A longer copy of the same story can share its opening with a preview.
     if rows.iter().any(|p| {
         p.article.is_some()
             && p.article != Some(owner.id())
-            && (p.text.starts_with(&lead.text) || p.text.starts_with(&second.text))
+            && (p.text.starts_with(&lead.text)
+                || p.text.starts_with(&second.text)
+                || (p.text.chars().nth(39).is_some() && description == Some(p.text.as_str())))
+            && !doc
+                .tree
+                .get(p.id)
+                .and_then(ElementRef::wrap)
+                .is_some_and(sidebar)
     }) {
         return None;
     }
@@ -1383,10 +1452,13 @@ fn story_path(url: &url::Url) -> &str {
 }
 
 pub(super) fn conflicts(node: ElementRef, url: &str) -> bool {
+    node.attr("data-article-id").is_some() || conflicting_context(node, url)
+}
+
+pub(super) fn conflicting_context(node: ElementRef, url: &str) -> bool {
     hidden_control(node)
         || blocked_panel(node)
         || restricted_region(node)
-        || node.attr("data-article-id").is_some()
         || node.attr("data-restricted").is_some()
         || matches!(
             node.attr("role"),
