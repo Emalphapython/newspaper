@@ -15,6 +15,114 @@ fn excluded(block: ElementRef) -> bool {
         .any(unrelated_detail)
 }
 
+// An opening photograph can live in the story header, one layout away
+// from the first paragraph. Verify the publisher's chosen image, headline
+// and selected opening before joining the public caption to that lead.
+pub(super) fn header_report<'a>(
+    doc: &Html,
+    url: &str,
+    title: &str,
+    body: &str,
+    figure: ElementRef,
+    caption: &'a str,
+) -> Option<&'a str> {
+    use super::{embedded, heading_tag, owner_layout};
+    let header = ElementRef::wrap(figure.parent()?)?;
+    if header.value().name() != "header" || figure.value().name() != "figure" || url.is_empty() {
+        return None;
+    }
+    let prose = caption.split('©').next()?.trim_end();
+    if !prose.ends_with(['.', '!', '?', '。', '！', '？', '।', '؟'])
+        || prose.chars().nth(39).is_none()
+        || normalize(body).contains(prose)
+    {
+        return None;
+    }
+    let conflict = |e: ElementRef| {
+        (if matches!(e.value().name(), "figure" | "figcaption" | "img") {
+            owner_layout::uncertain_source(e, url)
+        } else {
+            owner_layout::article_conflict(e, url)
+        }) || owner_layout::comment_markup(e)
+            || named(e, "promotion")
+            || named(e, "promotional")
+            || super::has_itemprop(e, "creditText")
+            || ["data-story-url", "data-article-url"]
+                .into_iter()
+                .any(|k| e.attr(k).is_some_and(|s| s != url))
+    };
+    if figure
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .chain(figure.descendent_elements())
+        .chain(std::iter::once(figure))
+        .any(conflict)
+    {
+        return None;
+    }
+    let mut elements = figure.child_elements();
+    let image = elements.next()?;
+    if image.value().name() != "img"
+        || elements.next()?.value().name() != "figcaption"
+        || elements.next().is_some()
+    {
+        return None;
+    }
+    let src = image.attr("src")?.trim();
+    if src.is_empty() {
+        return None;
+    }
+    let mut covers = doc
+        .root_element()
+        .descendent_elements()
+        .filter(|e| e.value().name() == "meta" && e.attr("property") == Some("og:image"));
+    let cover = covers.next()?;
+    if cover.attr("content")?.trim() != src
+        || ElementRef::wrap(cover.parent()?)?.value().name() != "head"
+        || covers.next().is_some()
+    {
+        return None;
+    }
+    let story = header
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|e| e.value().name() == "article")?;
+    // A heading, a cover and the first selected paragraph must be the
+    // first three editorial elements. Intervening sections break ownership.
+    let mut anchors = story.descendent_elements().filter(|e| {
+        let tag = e.value().name();
+        *e != story
+            && (matches!(tag, "h1" | "article" | "figure")
+                || heading_tag(tag)
+                || (tag == "p" && !text(*e).is_empty()))
+    });
+    let heading = anchors.next()?;
+    if heading.value().name() != "h1"
+        || heading.parent()?.id() != header.id()
+        || conflict(heading)
+        || owner_layout::linked_heading(heading)
+        || anchors.next()? != figure
+    {
+        return None;
+    }
+    let lead = anchors.next()?;
+    let line = body.lines().next()?;
+    if lead.value().name() != "p"
+        || line.chars().nth(44).is_none()
+        || text(lead) != line
+        || excluded(lead)
+        || lead.ancestors().filter_map(ElementRef::wrap).any(conflict)
+    {
+        return None;
+    }
+    let name = text(heading);
+    match embedded::matching_cover(doc, &name, url, src, caption) {
+        embedded::ArticleRecord::Conflict => None,
+        embedded::ArticleRecord::Missing if name != normalize(title) => None,
+        _ => Some(prose),
+    }
+}
+
 // A cover photo or a lead split off by a floating ad can precede the
 // selected text. Bind it to the first paragraph of the same article.
 fn restore_opening(line: ElementRef, body: &mut String) {

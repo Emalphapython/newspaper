@@ -110,7 +110,7 @@ pub(super) enum ArticleRecord<T> {
 fn article_record<T>(
     doc: &Html,
     field: &str,
-    read: impl Fn(&serde_json::Value) -> Option<T>,
+    read: impl Fn(&serde_json::Value, &[serde_json::Value]) -> Option<T>,
 ) -> ArticleRecord<T> {
     use ArticleRecord::*;
     let mut candidate = None;
@@ -148,7 +148,7 @@ fn article_record<T>(
             if candidate.is_some() || restricted_part(item) || stale_article(doc, item) {
                 return Conflict;
             }
-            candidate = read(item);
+            candidate = read(item, entries);
             if candidate.is_none() {
                 return Conflict;
             }
@@ -160,7 +160,7 @@ fn article_record<T>(
 // A missing article record leaves the visible page as evidence. A conflicting
 // article record cannot be treated as missing, even if the page title matches.
 pub(super) fn matching_report(doc: &Html, name: &str, url: &str) -> ArticleRecord<Option<String>> {
-    matching_article(doc, name, url, "headline", |item, _| {
+    matching_article(doc, name, url, "headline", |item, _, _| {
         Some(item["articleBody"].as_str().map(str::to_owned))
     })
 }
@@ -168,7 +168,7 @@ pub(super) fn matching_report(doc: &Html, name: &str, url: &str) -> ArticleRecor
 // Check even records that omit the headline. A second timestamped story
 // on the page makes a clock ambiguous. Require an explicit page address.
 pub(super) fn matching_publication(doc: &Html, name: &str, url: &str) -> ArticleRecord<String> {
-    matching_article(doc, name, url, "Article", |item, addressed| {
+    matching_article(doc, name, url, "Article", |item, _, addressed| {
         if !addressed {
             return None;
         }
@@ -189,12 +189,58 @@ fn same_article_address(url: &str, address: &str) -> bool {
             && address.trim_end_matches('/') == url.trim_end_matches('/'))
 }
 
+// Never copy a caption out of JSON. An image declared by the article can
+// contradict the visible figure, including via an in-graph reference.
+pub(super) fn matching_cover(
+    doc: &Html,
+    name: &str,
+    url: &str,
+    src: &str,
+    caption: &str,
+) -> ArticleRecord<()> {
+    matching_article(doc, name, url, "Article", |item, entries, addressed| {
+        if !addressed || item.get("thumbnailUrl").is_some_and(|t| t != src) {
+            return None;
+        }
+        let Some(image) = item.get("image") else {
+            return Some(());
+        };
+        if image.is_string() {
+            return (image == src).then_some(());
+        }
+        let mut photo = image;
+        if let Some(id) = image.get("@id") {
+            let mut matches = entries
+                .iter()
+                .filter(|e| e["@type"] == "ImageObject" && e["@id"] == *id);
+            photo = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+        }
+        if restricted_part(photo)
+            || disputed_state(photo)
+            || photo
+                .get("caption")
+                .is_some_and(|t| t.as_str().is_none_or(|s| normalize(s) != caption))
+        {
+            return None;
+        }
+        let mut links = [photo.get("url"), photo.get("contentUrl")]
+            .into_iter()
+            .flatten()
+            .peekable();
+        links.peek()?;
+        links.all(|s| s == src).then_some(())
+    })
+}
+
 fn matching_article<T>(
     doc: &Html,
     name: &str,
     url: &str,
     filter: &str,
-    read: impl Fn(&serde_json::Value, bool) -> Option<T>,
+    read: impl Fn(&serde_json::Value, &[serde_json::Value], bool) -> Option<T>,
 ) -> ArticleRecord<T> {
     let same_page = |v: &str| same_article_address(url, v);
     let root = doc.root_element();
@@ -202,7 +248,7 @@ fn matching_article<T>(
     if !same_page(address) || conflicting_url_with_alias(root, address, same_page) {
         return ArticleRecord::Conflict;
     }
-    article_record(doc, filter, |item| {
+    article_record(doc, filter, |item, entries| {
         let page = &item["mainEntityOfPage"];
         let addresses = [
             item.get("url"),
@@ -221,7 +267,7 @@ fn matching_article<T>(
         {
             return None;
         }
-        read(item, addresses.iter().any(Option::is_some))
+        read(item, entries, addresses.iter().any(Option::is_some))
     })
 }
 
@@ -232,7 +278,7 @@ pub(crate) fn structured_body(doc: &Html, title: &str) -> Option<String> {
     if title.is_empty() {
         return None;
     }
-    let ArticleRecord::Single((headline, body)) = article_record(doc, "articleBody", |item| {
+    let ArticleRecord::Single((headline, body)) = article_record(doc, "articleBody", |item, _| {
         Some((
             normalize(item["headline"].as_str()?),
             item["articleBody"].as_str()?.to_owned(),
