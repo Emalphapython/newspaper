@@ -41,7 +41,7 @@ static NUMERIC_DATE: LazyLock<Regex> = LazyLock::new(|| {
 static TEXT_DATES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     [
         r"(?P<month>[a-z]{3,9})\.?[\s-]+(?P<day>[0-9]{1,2})(?P<suffix>st|nd|rd|th)?[,\s-]+(?P<year>[0-9]{4})(?P<tail>[,\s].*)?",
-        r"(?P<day>[0-9]{1,2})(?:\.|(?P<suffix>st|nd|rd|th)(?:\s+of)?)?[\s-]+(?P<month>[a-z]{3,9})[\s-]+(?P<year>[0-9]{4})(?P<tail>[,\s].*)?",
+        r"(?P<day>[0-9]{1,2})(?:\.|(?P<suffix>st|nd|rd|th)(?:\s+of)?)?[\s-]+(?P<month>[a-z]{3,9})(?:,\s+|[\s-]+)(?P<year>[0-9]{4})(?P<tail>[,\s].*)?",
         r"(?P<month>[a-z]{3,9})\s+(?P<day>[0-9]{1,2})\s+(?P<tail>[0-9]{1,2}:.*?)\s+(?P<year>[0-9]{4})",
     ]
     .map(|body| {
@@ -53,7 +53,7 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)^
         (?:at\s+)?(?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{2})
-        (?::(?P<second>[0-9]{2})(?:[.,](?P<fraction>[0-9]+))?)?
+        (?::(?P<second>[0-9]{1,2})(?:[.,](?P<fraction>[0-9]+))?)?
         (?:\s*(?P<meridiem>am|pm))?
         (?:\s*(?P<zone>z|utc|gmt|[a-z]{2,5})|
            \s*(?:utc|gmt)?(?P<sign>[+-])(?P<offset_hour>[0-9]{1,2})(?::?(?P<offset_minute>[0-9]{2}))?(?P<utc_label>\s*\(UTC\))?)?
@@ -116,6 +116,157 @@ pub fn resolve(url: &str, candidates: &[String]) -> Option<String> {
         }
         repeated_day(path)
     })
+}
+
+fn publication_label(clock: scraper::ElementRef) -> bool {
+    let label = clock.text().collect::<String>();
+    let update = |s: &str| s.eq_ignore_ascii_case("updated") || s.eq_ignore_ascii_case("modified");
+    let separator = |c: char| !c.is_alphabetic();
+    if label.trim().is_empty() || label.split(separator).any(update) {
+        return false;
+    }
+    // A label can precede the element, e.g. "Last updated: <time>…".
+    let preceding_update = clock.prev_siblings().find_map(|n| {
+        if let Some(text) = n.value().as_text() {
+            return (!text.trim().is_empty()).then(|| {
+                text.rsplit(separator)
+                    .find(|w| !w.is_empty())
+                    .is_some_and(update)
+            });
+        }
+        let e = scraper::ElementRef::wrap(n)?;
+        Some(
+            e.text()
+                .flat_map(|s| s.split(separator))
+                .filter(|w| !w.is_empty())
+                .last()
+                .is_some_and(update),
+        )
+    });
+    preceding_update != Some(true)
+}
+
+// Missing dates pass the scraper's freshness check. Only consider a unique
+// visible timestamp when independent publication metadata agrees on the
+// instant. Neither a modification date nor a clock without an offset suffices.
+pub(super) fn corroborated_publication(
+    doc: &scraper::Html,
+    url: &str,
+    article: &super::Article,
+) -> Option<String> {
+    use super::{embedded, normalize, open_graph, owner_layout, stream};
+    use chrono::DateTime;
+    use scraper::ElementRef;
+    use std::{cell::LazyCell, collections::HashMap};
+
+    let previous = article.publish_date.as_deref();
+    if article.title.is_empty()
+        || url.is_empty()
+        || previous.is_some_and(|s| !s.ends_with("+00:00"))
+    {
+        return None;
+    }
+    let (mut heading, mut clock, mut declared) = (None, None, None);
+    for e in doc.root_element().descendent_elements() {
+        let slot = match e.value().name() {
+            "h1" => &mut heading,
+            "time" if e.attr("datetime").is_some() => &mut clock,
+            "meta"
+                if [e.attr("property"), e.attr("name")]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v.trim().eq_ignore_ascii_case("article:published_time")) =>
+            {
+                &mut declared
+            }
+            _ => continue,
+        };
+        if slot.replace(e).is_some() {
+            return None;
+        }
+    }
+    let (heading, clock) = (heading?, clock?);
+    let owner = |e: ElementRef| {
+        e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .find(|p| p.value().name() == "article")
+            .map(|e| e.id())
+    };
+    let name = normalize(&article.title);
+    let root = doc.root_element();
+    let complete = LazyCell::new(|| stream::completed_segments(doc, &mut HashMap::new()));
+    let placed = |e: ElementRef| {
+        e.value().name() == "div"
+            && e.attr("hidden").is_some()
+            && e.value()
+                .attrs()
+                .all(|(key, _)| matches!(key, "id" | "hidden"))
+            && e.attr("id").is_some_and(|id| complete.contains(id))
+    };
+    let linked_or_hidden = |e: ElementRef| {
+        e.value().name() == "a"
+            || super::has_itemprop(e, "dateModified")
+            || owner_layout::comment_markup(e)
+            || (owner_layout::article_conflict(e, url) && !placed(e))
+    };
+    if normalize(&heading.text().collect::<String>()) != name
+        || owner(clock) != owner(heading)
+        || !publication_label(clock)
+        || [heading, clock].into_iter().any(|n| {
+            n.ancestors()
+                .filter_map(ElementRef::wrap)
+                .chain(n.descendent_elements())
+                .chain(std::iter::once(n))
+                .any(linked_or_hidden)
+        })
+    {
+        return None;
+    }
+    let shown = metadata(clock.attr("datetime")?.trim())?;
+    let instant = DateTime::parse_from_rfc3339(&shown).ok()?;
+    let record = match embedded::matching_publication(doc, &name, url) {
+        embedded::ArticleRecord::Conflict => return None,
+        embedded::ArticleRecord::Single(value) => Some(metadata(value.trim())?),
+        embedded::ArticleRecord::Missing => None,
+    };
+    let meta = match declared {
+        Some(tag) => {
+            // Streamed documents can place the page metadata under body.
+            let parent = ElementRef::wrap(tag.parent()?)?;
+            let streamed = parent.value().name() == "body"
+                && owner(heading).is_some()
+                && heading.ancestors().filter_map(ElementRef::wrap).any(placed)
+                && open_graph(root, "og:url") == Some(url)
+                && open_graph(root, "og:title")
+                    .is_some_and(|s| normalize(s).split(" | ").next() == Some(name.as_str()));
+            if parent.value().name() != "head" && !streamed {
+                return None;
+            }
+            Some(metadata(tag.attr("content")?.trim())?)
+        }
+        None => None,
+    };
+    for stamp in meta.iter().chain(&record) {
+        if DateTime::parse_from_rfc3339(stamp).ok()? != instant {
+            return None;
+        }
+    }
+    // Preserve an existing selection unless the publisher confirms the
+    // same instant on a different calendar day in two independent places.
+    if record.as_ref() == Some(&shown)
+        && meta.as_deref().is_some_and(|utc| {
+            utc.ends_with("+00:00")
+                && shown.get(..10) != utc.get(..10)
+                && previous.unwrap_or(utc) == utc
+        })
+    {
+        return Some(shown);
+    }
+    if previous.is_some() {
+        None
+    } else {
+        meta.or(record)
+    }
 }
 
 // Some publishers join DD, time and an ID into one filename. The fork
@@ -432,20 +583,10 @@ pub(super) fn spanish_stamp(value: &str) -> Option<String> {
 }
 
 fn calendar(year: u32, month: u32, day: u32, tail: &str) -> Option<String> {
-    let days = match month {
-        2 if year.rem_euclid(4) == 0
-            && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0) =>
-        {
-            29
-        }
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        _ => return None,
-    };
-    if year == 0 || !(1..=days).contains(&day) {
+    if year == 0 {
         return None;
     }
+    chrono::NaiveDate::from_ymd_opt(year.try_into().ok()?, month, day)?;
     let time = if tail.is_empty() {
         "00:00:00".to_owned()
     } else {
