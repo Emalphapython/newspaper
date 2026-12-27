@@ -9192,6 +9192,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
     if encoded_pdf
+        || unusable_response(&article.text)
         || offer_only
         || challenge
         || masked_quotes_only(&article.text)
@@ -10634,6 +10635,29 @@ fn loading_screen(doc: &Html, text: &str) -> bool {
         && normalize(&main.text().collect::<String>()) == text
 }
 
+// Preserve the caller's retry for a failed download masquerading as prose.
+// Require pervasive decoding damage and binary controls together. Ordinary
+// replacement characters in multilingual reporting are harmless.
+fn unusable_response(text: &str) -> bool {
+    if text.starts_with("Too Many Requests") {
+        let words: Vec<_> = text.split_whitespace().take(8).collect();
+        return matches!(words.as_slice(), ["Too","Many","Requests","client_ip:",ip,"request_id:",id]
+            if ip.parse::<std::net::IpAddr>().is_ok() && id.bytes().all(|c| c.is_ascii_digit()));
+    }
+    if !text.contains(char::REPLACEMENT_CHARACTER) {
+        return false;
+    }
+    let mut replacements = 0usize;
+    let mut controls = 0usize;
+    let mut total = 0usize;
+    for c in text.chars() {
+        total += 1;
+        replacements += usize::from(c == char::REPLACEMENT_CHARACTER);
+        controls += usize::from(c.is_control() && !c.is_whitespace());
+    }
+    replacements >= 32 && replacements > total / 5 && controls > total / 50
+}
+
 // The caller retries an empty body. Never reject a story because it contains
 // a notice. Every paragraph in the selected text must itself be a notice.
 fn notice_only(text: &str) -> bool {
@@ -10676,7 +10700,7 @@ fn notice_only(text: &str) -> bool {
             r"(?:disclaimer: )?(?:{PURPOSE}(?:(?: and|\. this) {ADVICE})?|this (?:information |article |material )?{ADVICE}|{OPINION})"
         );
         Regex::new(&format!(
-            r"(?i)\A(?:{SIGNUP}|{disclosure}|{TRANSLATIONS})[.!。！]?\z"
+            r"(?i)\A(?:{SIGNUP}|you have permission to edit this article|{disclosure}|{TRANSLATIONS})[.!。！]?\z"
         ))
         .unwrap()
     });
@@ -12884,7 +12908,10 @@ fn parse_page(
     }
     competing_panels::filter(&mut passages, doc);
     let mut text = (update_count >= 3)
-        .then(|| competing_panels::updates(&passages, doc, url))
+        .then(|| {
+            competing_panels::updates(&passages, doc, url)
+                .or_else(|| competing_panels::stream_lead(&passages, doc, url, &headings, &title))
+        })
         .flatten()
         .unwrap_or_else(|| {
             // Several posts can each have their own publication time. Only

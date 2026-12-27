@@ -75,6 +75,7 @@ fn a_notice_alone_leaves_a_retry_but_never_vetoes_a_report() {
     let url = "https://publisher.example/markets/7";
     let link = "<link rel='alternate' type='application/json' href='/wp-json/wp/v2/posts/7'>";
     for notice in [
+        "You have permission to edit this article.",
         "Sign up for our daily newsletter.",
         "Sign up for our free newsletter.",
         "Sign up to receive our free daily newsletter.",

@@ -346,6 +346,20 @@ access signals still prevent recovery.
 cargo test --locked --test wrapped_reporting --test front_context
 ```
 
+R29Y distinguishes an archive page's own report from older updates.
+Use the visible paragraph following its headline only when the requested
+page, description, dated update identifiers and public live blog agree.
+This can recover a summary, not the full story from another page. Do not
+apply this to links targeting individual posts.
+
+A standalone editing prompt, a rate limit response with diagnostic IDs,
+or text dominated by decoding errors and binary controls leaves the caller
+free to retry. Isolated replacement characters are allowed.
+
+```sh
+cargo test --locked --test archive_retry --test standalone_widgets --test competing_panels
+```
+
 ## Offline verification
 
 From the repository root with the extension and Python dependencies installed:
