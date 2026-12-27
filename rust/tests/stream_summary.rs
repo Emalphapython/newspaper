@@ -108,3 +108,38 @@ fn financial_reporting_about_premiums_is_not_a_registration_flag() {
     );
     assert!(parse(&html, "en").text.contains(B));
 }
+
+#[test]
+fn completed_article_can_use_plain_divs_as_paragraphs() {
+    let page = format!(
+        r#"<meta property="og:type" content="article"><main><p>{LEAD}</p>
+        <!--$?--><template id="B:0"></template><!--/$--></main>
+        <div hidden id="S:0"><template id="P:1"></template></div>
+        <div hidden id="S:1"><article><h1>New housing</h1><section>
+        <div>{A}</div><div><br></div><div>{B}</div></section></article></div>
+        <script>$RS("S:1","P:1")</script><script>$RC("B:0","S:0")</script>"#
+    );
+    assert_eq!(parse(&page, "en").text, format!("{A}\n\n{B}"));
+    for blocked in [
+        page.replace("$RC(", "// $RC("),
+        page.replace("$RS(", "// $RS("),
+        page.replace("<section>", "<section class='paywall'>"),
+        page.replace("<section>", "<section aria-hidden='true'>"),
+        page.replace("<article>", "<article data-status='draft'>"),
+        page.replace("<article>", "<article class='hidden'>"),
+        format!(
+            r#"{page}<script type="application/ld+json">{{"@type":"NewsArticle","isDeleted":true}}</script>"#
+        ),
+        page.replace("<article>", "<article class='related'>"),
+        page.replace("<article>", "<article data-access='private'>"),
+        page.replace("<section>", "<section hidden>"),
+        page.replace(
+            &format!("<p>{LEAD}</p>"),
+            &format!("<article><p>{LEAD}</p></article>"),
+        ),
+        page.replace("article>", "aside>"),
+        page.replace(&format!("<div>{B}</div>"), ""),
+    ] {
+        assert_eq!(parse(&blocked, "en").text, LEAD, "{blocked}");
+    }
+}

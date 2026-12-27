@@ -8661,6 +8661,10 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             let body = Html::parse_document(&main.html());
             article.text =
                 parse_document(&body, "", &article.language, &HashSet::new(), false).text;
+        } else if !locked && html.contains("--access-wall") {
+            if let Some(lead) = public_previews::branded_lead(&doc, url) {
+                article.text = lead;
+            }
         }
     }
     if article.text.is_empty()
@@ -9062,6 +9066,26 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = text;
         }
     }
+    if article.text.is_empty()
+        && (html.contains("articleBody") || html.contains("-article-content"))
+        && !*recovery_blocked
+        // An unrelated paid card does not make a visible column private.
+        // Check the column and its ancestors, plus page-level declarations.
+        && !access_denied(html)
+    {
+        if let Some(text) = inline_ad_layout::public_column(&doc, url, &article.language) {
+            article.text = text;
+        }
+    }
+    if article.text.is_empty()
+        && (article.title.ends_with("...") || article.title.ends_with('…'))
+        && !*recovery_blocked
+        && !*embedded_blocked
+    {
+        if let Some(text) = public_previews::dispatch(&doc, url, &article.title) {
+            article.text = text;
+        }
+    }
     disclaimer::strip(&doc, &mut article.text, || {
         *recovery_blocked || *embedded_blocked
     });
@@ -9098,7 +9122,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     if encoded_pdf
         || offer_only
         || challenge
-        || standalone_widget(&article.text)
+        || notice_only(&article.text)
         || interstitial(&article.text)
         || breadcrumb_only(&doc, &article.text)
     {
@@ -10503,6 +10527,26 @@ fn comment_notice(text: &str) -> bool {
         && text.ends_with("评论内容只代表网友个人观点，与本网站立场无关。")
 }
 
+// The caller retries an empty body. Recognize complete notices only after
+// selection so that even a one-line report beside a notice survives.
+fn notice_only(text: &str) -> bool {
+    if text.is_empty() || text.len() > 512 {
+        return false;
+    }
+    static NOTICE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\A(?:",
+            r"(?:sign up for|subscribe to) (?:our |the )?(?:daily |weekly |email )?newsletter",
+            r"|subscribe to receive (?:these )?updates in your inbox(?: every morning)?",
+            r"|(?:disclaimer: )?(?:(?:this (?:article|information)|all information provided) is for (?:informational|educational) purposes only(?: and|\. this) |this (?:information |article )?)",
+            r"(?:is not|does not constitute) (?:financial|investment) advice",
+            r")[.!]?\z"
+        )).unwrap()
+    });
+    text.split("\n\n")
+        .all(|line| standalone_widget(line) || NOTICE.is_match(line))
+}
+
 // An entire widget can outrank reporting. Reject only a standalone
 // control or unexpanded reading, never a sentence that quotes it.
 fn standalone_widget(text: &str) -> bool {
@@ -10546,6 +10590,7 @@ fn standalone_widget(text: &str) -> bool {
             "התנתקות\n\nהאם אתה רוצה להתנתק?"
                 | "האם אתה רוצה להתנתק?"
                 | "Note: You will be signed up automatically after adding email"
+                | "Note: You will be signed up automatically after adding email."
         ),
     }
 }

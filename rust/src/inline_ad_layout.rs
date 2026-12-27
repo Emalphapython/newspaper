@@ -160,3 +160,94 @@ fn story_column(e: ElementRef, token: &str) -> bool {
     }
     false
 }
+
+// A publisher can name an entire layout after its social or ad placement.
+// Recover only the declared column on an otherwise empty page. Re-scoring
+// the outer layout also admits its siblings and can displace a real story.
+pub(super) fn public_column(doc: &super::Html, url: &str, language: &str) -> Option<String> {
+    use super::{embedded, id_or_class, normalize};
+    let root = doc.root_element();
+    let mut bodies = root.descendent_elements().filter(|n| {
+        super::article_body(*n) || n.value().classes().any(|c| c.ends_with("-article-content"))
+    });
+    let body = bodies.next()?;
+    let mut headings = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1");
+    let h = headings.next()?;
+    let blocked = |e: ElementRef| {
+        super::unrelated_detail(e)
+            || super::restricted_region(e)
+            || embedded::conflicting_labels(e, url)
+    };
+    let owner = |n: ElementRef| {
+        n.ancestors()
+            .filter_map(ElementRef::wrap)
+            .find(|e| e.value().name() == "article")
+            .map(|e| e.id())
+    };
+    let mut placement = false;
+    for node in body.ancestors().filter_map(ElementRef::wrap).chain([body]) {
+        if blocked(node) {
+            return None;
+        }
+        placement |= id_or_class(node).any(|s| {
+            s.split(['-', '_', ' '])
+                .any(|w| matches!(w, "social" | "ads" | "ad"))
+        });
+    }
+    if !placement
+        || bodies.next().is_some()
+        || headings.next().is_some()
+        || owner(h).is_some_and(|id| Some(id) != owner(body))
+        || h.ancestors()
+            .filter_map(ElementRef::wrap)
+            .chain([h])
+            .any(blocked)
+        || embedded::unique_meta(root, url, "og:type")? != "article"
+        || (!url.is_empty() && embedded::conflicting_url(root, url))
+        || embedded::disputed_publication(root, url)
+    {
+        return None;
+    }
+    let heading = super::visible_heading(h, &Default::default()).replace('\u{2060}', "");
+    let suffix = embedded::unique_meta(root, url, "og:title")?.strip_prefix(&heading)?;
+    if heading.is_empty()
+        || !(suffix.is_empty() || suffix.starts_with(" - ") || suffix.starts_with(" | "))
+    {
+        return None;
+    }
+    let summary = normalize(embedded::unique_meta(root, url, "og:description")?);
+    let invalid = |n: ElementRef| {
+        blocked(n) || n.value().name() == "article" || id_or_class(n).any(|v| NOISE.is_match(v))
+    };
+    let mut paragraphs = body
+        .descendent_elements()
+        .filter(|n| n.value().name() == "p")
+        .filter(|p| {
+            !p.ancestors()
+                .filter_map(ElementRef::wrap)
+                .take_while(|e| *e != body)
+                .any(invalid)
+                && !p.descendants().filter_map(ElementRef::wrap).any(invalid)
+        })
+        .filter(|p| p.text().any(|s| !s.trim().is_empty()));
+    let first = paragraphs.next()?;
+    let lead = normalize(&first.text().collect::<String>());
+    summary.chars().nth(39)?;
+    lead.chars().nth(39)?;
+    if !(lead.starts_with(&summary) || summary.starts_with(&lead)) {
+        return None;
+    }
+    let rest = paragraphs.map(|p| p.html()).collect::<String>();
+    if rest.is_empty() {
+        return None;
+    }
+    let story = super::public_body(&format!("{}{rest}", first.html()), language);
+    // Text nodes omit <br>, which the article parser keeps as a new line.
+    let mut start = story.chars().filter(|c| !c.is_whitespace());
+    lead.chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|c| start.next() == Some(c))
+        .then_some(story)
+}

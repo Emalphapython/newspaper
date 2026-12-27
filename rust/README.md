@@ -260,6 +260,22 @@ cargo test --locked --test prompt_competition --test standalone_widgets \
   --test login_panel --test staged_story
 ```
 
+R29S keeps a selected story when a sidebar repeats its opening. If the
+body is empty, a visible article column can still supply the report when
+its headline and lead match the publisher's metadata. A one-line dispatch
+needs matching visible text and its own timestamp. The timestamp alone
+does not set the publication date. A signup prompt or financial notice
+recognized as the entire result leaves the caller free to retry.
+
+Test these cases alongside public previews, completed stream segments,
+Korean paragraphs with emphasis and public Japanese application data.
+
+```sh
+cargo test --locked --test inline_ad_layout --test dispatch \
+  --test page_shells --test staged_public --test stream_summary \
+  --test application_state --test standalone_widgets
+```
+
 ## Offline verification
 
 From the repository root with the extension and Python dependencies installed:

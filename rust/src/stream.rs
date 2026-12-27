@@ -210,7 +210,7 @@ pub(super) fn extract(
     // A busy main's own status label is only a placeholder for its
     // completed boundary, regardless of the page language.
     if !previous.is_empty()
-        && !completes_story(visible, &segments, previous, &story)
+        && !completes_story(visible, &segments, previous, &story, url)
         && !slots.values().any(|id| {
             doc.tree
                 .get(*id)
@@ -282,11 +282,20 @@ pub(super) fn extract(
 // A summary, byline or footer may win before the story arrives. Require
 // substantial paragraphs in a completed segment and an article page. A
 // separate visible article must never be displaced by another story.
-fn completes_story(doc: &Html, segments: &HashSet<&str>, previous: &str, story: &str) -> bool {
+fn completes_story(
+    doc: &Html,
+    segments: &HashSet<&str>,
+    previous: &str,
+    story: &str,
+    url: &str,
+) -> bool {
     if story.len() <= previous.len() * 2 {
         return false;
     }
     let mut page = false;
+    // Only a completed, published article can supply plain div paragraphs.
+    let disputed =
+        std::cell::LazyCell::new(|| super::embedded::disputed_publication(doc.root_element(), url));
     let mut paragraphs = 0;
     for e in doc
         .root_element()
@@ -327,10 +336,17 @@ fn completes_story(doc: &Html, segments: &HashSet<&str>, previous: &str, story: 
                     return false;
                 }
             }
-            "p" if paragraphs < 2 => {
+            "p" | "div" if paragraphs < 2 => {
+                // Some editors output one text-only div per paragraph.
+                // Nested containers would double-count a single passage.
+                let div = e.value().name() == "div";
+                if div && e.child_elements().next().is_some() {
+                    continue;
+                }
                 let text = normalize(&e.text().collect::<String>());
                 if text.chars().nth(79).is_some()
                     && story.contains(&text)
+                    && (!div || (!*disputed && plain_article_line(e, url)))
                     && e.ancestors()
                         .filter_map(ElementRef::wrap)
                         .any(|v| v.attr("id").is_some_and(|id| segments.contains(id)))
@@ -342,6 +358,20 @@ fn completes_story(doc: &Html, segments: &HashSet<&str>, previous: &str, story: 
         }
     }
     page && paragraphs >= 2
+}
+
+fn plain_article_line(e: ElementRef, url: &str) -> bool {
+    let mut article = false;
+    for n in e.ancestors().filter_map(ElementRef::wrap).chain([e]) {
+        if named(n, "hidden")
+            || super::noneditorial_detail(n)
+            || super::embedded::conflicting_region(n, url)
+        {
+            return false;
+        }
+        article |= n.value().name() == "article";
+    }
+    article
 }
 
 // Restore insertion order without executing scripts. Move only top-level

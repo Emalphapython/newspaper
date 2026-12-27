@@ -69,3 +69,48 @@ fn hidden_gallery_titles_do_not_displace_the_report() {
         assert!(parse(&other, "en").text.contains(unrelated), "{other}");
     }
 }
+
+#[test]
+fn a_notice_alone_leaves_a_retry_but_never_vetoes_a_report() {
+    let url = "https://publisher.example/markets/7";
+    let link = "<link rel='alternate' type='application/json' href='/wp-json/wp/v2/posts/7'>";
+    for notice in [
+        "Sign up for our daily newsletter.",
+        "Subscribe to receive these updates in your inbox every morning.",
+        "Note: You will be signed up automatically after adding email.",
+        "This is not investment advice.",
+        "This information does not constitute investment advice.",
+        "Disclaimer: This article is for informational purposes only and does not constitute investment advice.",
+        "Disclaimer: All information provided is for educational purposes only. This does not constitute financial advice.",
+    ] {
+        let shell = format!("{link}<article><p>{notice}</p></article>");
+        let empty = emalpha_newspaper::inspect(&shell, url, "en");
+        assert!(empty.article.text.is_empty(), "{notice}");
+        assert_eq!(empty.links, ["https://publisher.example/wp-json/wp/v2/posts/7"]);
+        for story in [
+            format!("<p>{notice}</p><p>{REPORT}</p>"),
+            format!("<p>{REPORT}</p><p>{notice}</p>"),
+            format!("<p>{notice} {REPORT}</p>"),
+        ] {
+            let full = emalpha_newspaper::inspect(&format!("{link}<article>{story}</article>"), url, "en");
+            assert!(full.article.text.contains(REPORT), "{story}");
+            assert!(full.links.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_report_about_a_notice_is_still_news() {
+    for line in [
+        "Sign up for our daily newsletter was the phrase at issue in the trial.",
+        "This is not investment advice, the finance minister told the committee.",
+        "Disclaimer: The company withdrew its earnings forecast on Tuesday.",
+        "This is not investment advice. The regulator rejected the disclaimer.",
+        "The campaign to sign up for our daily newsletter reached one million readers.",
+    ] {
+        assert_eq!(
+            parse(&format!("<article><p>{line}</p></article>"), "en").text,
+            line
+        );
+    }
+}

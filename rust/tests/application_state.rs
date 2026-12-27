@@ -206,3 +206,102 @@ fn numeric_article_requires_page_identity_and_public_content() {
         assert!(parse_with_url(BY_ID, url, "en").text.is_empty());
     }
 }
+
+const DETAIL_URL: &str = "https://example.org/world/789";
+const JP_LEAD: &str = "地域の企業と自治体が共同で進めてきた鉄道の延伸計画について、鉄道会社は本日、来年度中に工事を始めると発表した。";
+const JP_END: &str = "新駅の建設費用の半分は自治体が負担する。残りの費用については、鉄道会社が社債を発行して資金を調達する。";
+
+fn detailed_page() -> String {
+    let date = "2026-12-14T12:00:00+09:00";
+    let public = serde_json::json!({
+        "@type": "NewsArticle", "url": DETAIL_URL, "headline": "地域経済",
+        "isAccessibleForFree": true, "datePublished": date, "description": format!("{JP_LEAD}……")
+    });
+    let state = serde_json::json!({
+        "page": "/world/[id]", "query": {"id": "789"}, "isFallback": false,
+        "props": {"pageProps": {"id":"789", "articleDetailData": {"article":{
+            "article":{"id":789, "free":true, "created_at":date, "content_summary":format!("{JP_LEAD}…")},
+            "all_read":true, "content_html":format!("{JP_LEAD}\n{JP_END}")
+        }}, "related": [{"article": {"free":true}, "content_html":"A recommendation rather than the primary report."}]}}
+    });
+    format!(
+        r#"<title>地域経済 - Business</title><meta property="og:title" content="地域経済 - Business">
+        <meta name="description" content="{JP_LEAD}……">
+        <meta property="og:url" content="{DETAIL_URL}"><meta property="og:description" content="{JP_LEAD}……">
+        <script type="application/ld+json">{public}</script>
+        <h1>Top stories</h1><article><header><h1>地域経済</h1></header></article>
+        <script type="application/json" id="__NEXT_DATA__">{state}</script>"#
+    )
+}
+
+#[test]
+fn published_detail_requires_primary_route_and_three_public_signals() {
+    let html = detailed_page();
+    let result = parse_with_url(&html, DETAIL_URL, "ja");
+    assert_eq!(result.text, format!("{JP_LEAD}\n\n{JP_END}"));
+    for (before, after) in [
+        ("\"free\":true", "\"free\":false"),
+        ("\"all_read\":true", "\"all_read\":false"),
+        (
+            "\"isAccessibleForFree\":true",
+            "\"isAccessibleForFree\":false",
+        ),
+        ("\"created_at\":", "\"unpublished\":"),
+        (
+            "\"articleDetailData\":{",
+            "\"articleDetailData\":{\"draft\":true,",
+        ),
+        ("\"id\":789", "\"id\":788"),
+        ("\"id\":\"789\"", "\"id\":\"788\""),
+        ("/world/[id]", "/other/[id]"),
+        ("<h1>地域経済", "<h1>別の地域"),
+        ("<article>", "<article hidden>"),
+        ("\"content_summary\":\"", "\"content_summary\":\"別の"),
+        ("\"content_html\":\"", "\"content_html\":\"別の"),
+    ] {
+        let changed = html.replacen(before, after, 1);
+        assert_ne!(changed, html);
+        assert!(
+            parse_with_url(&changed, DETAIL_URL, "ja").text.is_empty(),
+            "{before}"
+        );
+    }
+}
+
+#[test]
+fn free_detail_never_overrides_private_or_stale_state() {
+    let html = detailed_page();
+    for field in [
+        r#""isDeleted":true"#,
+        r#""isPublic":false"#,
+        r#""status":"private""#,
+        r#""requiresLogin":true"#,
+        r#""protected":true"#,
+        r#""isMembersOnly":true"#,
+        r#""headline":"Other report""#,
+        r#""url":"https://example.org/world/324""#,
+    ] {
+        let changed = html.replacen(r#""id":789"#, &format!(r#""id":789,{field}"#), 1);
+        assert_ne!(changed, html);
+        assert!(
+            parse_with_url(&changed, DETAIL_URL, "ja").text.is_empty(),
+            "{field}"
+        );
+    }
+    for changed in [
+        html.replace("id=\"__NEXT_DATA__\"", "id=\"__NEXT_DATA__\" hidden"),
+        html.replacen(JP_LEAD, "Different story", 1),
+        html.replace("<article>", "<article class='related'>"),
+        html.replace(
+            "<script type=\"application/ld+json\"",
+            "<script hidden type=\"application/ld+json\"",
+        ),
+        format!("<link rel='canonical' href='/other'>{html}"),
+    ] {
+        assert_ne!(changed, html);
+        assert!(
+            parse_with_url(&changed, DETAIL_URL, "ja").text.is_empty(),
+            "{changed}"
+        );
+    }
+}

@@ -40,3 +40,37 @@ fn registration_for_another_story() {
         .text
         .is_empty());
 }
+
+#[test]
+fn branded_layout_keeps_only_visible_paragraphs_before_a_wall() {
+    let page = format!(
+        r#"<meta property="og:type" content="article"><meta property="og:title" content="Opening day">
+        <div class="news-ads-branding"><h1>Opening day</h1><main>
+        <div class="story-body--access-wall"><div class="prose">
+        <p>{A}</p><article class="related"><p>Another story</p></article><p>{B}</p>
+        </div><div><div class="offer--paywall"><p>Members only paragraph.</p></div></div></div>
+        <p>Other card</p></main></div>"#
+    );
+    assert_eq!(parse(&page, "en").text, format!("{A}\n\n{B}"));
+    for blocked in [
+        page.replace("<main>", "<main class='paywall'>"),
+        page.replace("<main>", "<main data-access='private'>"),
+        page.replace("<main>", "<main hidden>"),
+        page.replace("<p>", "<p hidden>"),
+        page.replace("<p>", "<p data-status='draft'>"),
+        page.replace("<h1>", "<h1 hidden>"),
+        format!(
+            r#"{page}<script type="application/ld+json">{{"@type":"NewsArticle","isPublished":false}}</script>"#
+        ),
+        page.replace("<h1>Opening day", "<h1>Other headline"),
+        page.replace("class=\"prose\"", "hidden"),
+        page.replace("class=\"prose\"", "data-status='draft'"),
+        page.replace("class=\"prose\"", "data-premium='true'"),
+        page.replace("class=\"prose\"", "class='subscriber-only'"),
+        page.replace("class=\"prose\"", "class='related'"),
+        page.replace("class=\"prose\"", "class='paywall'"),
+        page.replace("offer--paywall", "offer--newsletter") + "<aside class=paywall></aside>",
+    ] {
+        assert!(parse(&blocked, "en").text.is_empty(), "{blocked}");
+    }
+}
