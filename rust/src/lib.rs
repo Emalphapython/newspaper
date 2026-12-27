@@ -2474,6 +2474,28 @@ fn hidden(
     e.value().name() == "svg" || hidden_except_svg(e, in_story, segments, retry, branding)
 }
 
+// Preserve explicit line breaks without splitting words at inline formatting.
+fn text_with_breaks(e: ElementRef) -> String {
+    let mut text = String::new();
+    for node in e.descendants() {
+        if let Some(t) = node.value().as_text() {
+            text.push_str(t);
+        } else if node.value().as_element().is_some_and(|e| e.name() == "br") {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+fn editor_region(wall: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    if !named(wall, "wall") || !named(wall, "protected-content") {
+        return None;
+    }
+    wall.parent()
+        .and_then(ElementRef::wrap)
+        .filter(|p| named(*p, "no-paywall"))
+}
+
 // A publisher may reuse the same continuation layout for paid and free
 // stories. Only trust a declaration scoped to this article and selector.
 fn declared_free_region(region: ElementRef<'_>) -> Option<&str> {
@@ -2486,6 +2508,10 @@ fn declared_free_region(region: ElementRef<'_>) -> Option<&str> {
         .filter(|e| has_itemprop(*e, "hasPart"));
     let part = declarations.next()?;
     if declarations.next().is_some()
+        || std::iter::once(article)
+            .chain(article.ancestors().filter_map(ElementRef::wrap))
+            .any(|e| restricted_region(e) || visibility_attrs(e).paid_block)
+        || visibility_attrs(region).paid_block
         || !matches!(
             part.attr("itemtype"),
             Some("http://schema.org/WebPageElement" | "https://schema.org/WebPageElement")
@@ -2531,16 +2557,22 @@ fn declared_free_region(region: ElementRef<'_>) -> Option<&str> {
         .child_elements()
         .filter(|e| named(*e, "wall") && named(*e, "protected-content"))
     {
-        for block in wall
-            .descendants()
-            .filter_map(ElementRef::wrap)
-            .filter(|e| e.attr("data-block-type") == Some("unstyled"))
-        {
-            let prose = normalize(&block.text().collect::<String>());
-            if !body.contains(&prose) {
+        for block in wall.descendants().filter_map(ElementRef::wrap) {
+            if restricted_region(block) || visibility_attrs(block).paid_block {
                 return None;
             }
-            confirmed |= !prose.is_empty();
+            if block.attr("data-block-type") != Some("unstyled") {
+                continue;
+            }
+            let prose = text_with_breaks(block);
+            // Publishers can serialize a question and answer with a space
+            // between them or concatenate the text nodes without one.
+            if !body.contains(&normalize(&prose))
+                && !body.contains(&normalize(&block.text().collect::<String>()))
+            {
+                return None;
+            }
+            confirmed |= !prose.trim().is_empty();
         }
     }
     confirmed.then_some(text)
@@ -3022,8 +3054,7 @@ fn hidden_except_svg(
                 && item.get("hasPart").is_none()) != Some(true)
                 || e.ancestors().last().is_some_and(|root| root.descendants()
                     .filter_map(ElementRef::wrap).any(access_marker))))
-        || (tag == "div" && named(e, "wall") && named(e, "protected-content")
-            && e.parent().and_then(ElementRef::wrap).is_some_and(|p| named(p, "no-paywall") && declared_free_region(p).is_none()))
+        || (tag == "div" && editor_region(e).is_some_and(|p| declared_free_region(p).is_none()))
         || (attrs.inert
             && named(e, "--blurredContent")
             && id_or_class(e).any(|v| RESTRICTED.is_match(v)))
@@ -4920,14 +4951,7 @@ fn editorial_insets(doc: &Html, text: &mut String) {
                     .filter_map(ElementRef::wrap)
                     .filter(|v| v.value().name() == "p")
                 {
-                    let mut line = String::new();
-                    for node in p.descendants() {
-                        if let Some(t) = node.value().as_text() {
-                            line.push_str(t);
-                        } else if node.value().as_element().is_some_and(|e| e.name() == "br") {
-                            line.push('\n');
-                        }
-                    }
+                    let line = text_with_breaks(p);
                     lines.extend(line.lines().map(normalize).filter(|s| !s.is_empty()));
                 }
                 if hidden_control(e) || unsafe_node(heading) {
@@ -11915,6 +11939,7 @@ fn parse_page(
     let mut restricted = None;
     let mut slides = Vec::new();
     let mut invitation_end = None;
+    let mut editor_wall = None;
     // Maintain list and quote boundaries in traversal order. Walking every
     // ancestor of every new block is quadratic on deeply nested documents.
     let mut groups = Vec::new();
@@ -12075,6 +12100,9 @@ fn parse_page(
                         }
                         skip = Some(n.id());
                         continue;
+                    }
+                    if tag == "div" && editor_wall.is_none() && editor_region(e).is_some() {
+                        editor_wall = Some(n.id());
                     }
                     if tag == "section"
                         && named(e, "abstract")
@@ -12585,7 +12613,17 @@ fn parse_page(
                         _ => {}
                     }
                 } else if let (Some(t), Some(b)) = (n.value().as_text(), blocks.last_mut()) {
-                    if b.suppressed {
+                    // The declaration corroborates only the editor blocks.
+                    // Unrelated text in the same panel must not win scoring.
+                    if b.suppressed
+                        || editor_wall.is_some_and(|wall| {
+                            !n.ancestors()
+                                .take(32)
+                                .take_while(|p| p.id() != wall)
+                                .filter_map(ElementRef::wrap)
+                                .any(|e| e.attr("data-block-type") == Some("unstyled"))
+                        })
+                    {
                         continue;
                     }
                     // Keep short cells between scored story passages, even with
@@ -12610,6 +12648,9 @@ fn parse_page(
                 }
             }
             Edge::Close(n) => {
+                if editor_wall == Some(n.id()) {
+                    editor_wall = None;
+                }
                 while links.pop_if(|(end, _)| *end == n.id()).is_some() {}
                 if skip.is_some() {
                     if skip == Some(n.id()) {

@@ -68,7 +68,44 @@ fn explicit_free_part_must_identify_the_whole_article_region() {
         html.replace("hasPart","other"),
         html.replace("</span>","</span><span itemprop='hasPart'><meta itemprop='isAccessibleForFree' content='false'></span>"),
         html.replace("<div class=\"cropped-block\">","<div class=\"cropped-block\" data-access='premium'>"),
+        html.replace("<article>", "<article data-paid='true'>"),
+        html.replace("cropped-block", "restricted"),
     ] {
         assert!(!parse(&bad,"en").text.contains(STORY));
+    }
+}
+
+#[test]
+fn public_interview_keeps_line_breaks_and_checks_the_entire_answer() {
+    let question = "When will the bridge reopen?";
+    let html = format!(
+        r#"<article><span itemprop="hasPart" itemtype="https://schema.org/WebPageElement"><meta itemprop="isAccessibleForFree" content="true"><meta itemprop="cssSelector" content=".no-paywall"></span>
+        <meta itemprop="articleBody" content="{LEAD} {question} {STORY}">
+        <div class="no-paywall"><div data-block-type="unstyled"><p>{LEAD}</p></div>
+        <div class="wall protected-content"><div class="cropped-block"><div data-block-type="unstyled"><p><strong>{question}</strong><br>{STORY}</p></div></div></div></div></article>"#
+    );
+    for doc in [
+        html.clone(),
+        html.replace("</strong><br>", "<br></strong>"),
+        html.replace("<br>The council", "<br><br>The coun<em>cil</em>"),
+        html.replace("? The council", "?The council"),
+    ] {
+        let text = parse(&doc, "en").text;
+        assert!(text.contains(question) && text.contains(STORY), "{text}");
+    }
+    for doc in [
+        html.replace("<br>", ""),
+        html.replace("<br>The council", "<br>The municipality"),
+        html.replace("cropped-block", "premium"),
+        html.replace("content=\"true\"", "content=\"false\""),
+    ] {
+        assert!(!parse(&doc, "en").text.contains(question));
+    }
+    let other =
+        "Westbrook has overturned the decision to build a supermarket in the park next year.";
+    for extra in [other.to_string(), format!("<p>{other}</p>")] {
+        let doc = html.replace("</p></div></div>", &format!("</p></div>{extra}</div>"));
+        let text = parse(&doc, "en").text;
+        assert!(text.contains(STORY) && !text.contains(other), "{text}");
     }
 }

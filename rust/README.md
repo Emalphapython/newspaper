@@ -332,6 +332,20 @@ article. Continue filtering individual ad slots and hidden panels.
 cargo test --locked --test story_identity --test competing_panels --test inline_ad_layout
 ```
 
+R29X keeps a report when a shared layout places the article column next
+to sharing controls. The headline must belong to the surrounding article.
+Keep filtering the controls and unrelated panels independently.
+
+For a continuation declared free for this article, compare each editor
+block against the publisher's article body. A line break between an
+interview question and answer can stand for a space. Keep inline words
+intact and exclude unverified text outside the editor blocks. Conflicting
+access signals still prevent recovery.
+
+```sh
+cargo test --locked --test wrapped_reporting --test front_context
+```
+
 ## Offline verification
 
 From the repository root with the extension and Python dependencies installed:

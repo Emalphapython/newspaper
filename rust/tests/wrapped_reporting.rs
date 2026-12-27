@@ -27,6 +27,118 @@ fn sharing_shell_around_declared_body() {
     let t = parse(&html, "ko").text;
     assert!(t.contains("174") && !t.contains("Unwanted"), "{t}");
 }
+
+const LEAD: &str =
+    "O banco aprovou mais de seis bilhões de reais em crédito para a indústria farmacêutica.";
+const END: &str =
+    "Os contratos vão financiar a produção de vacinas e a modernização de sete fábricas.";
+const PROFILE: &str = "O autor estudou jornalismo e trabalha na redação desde a criação do jornal.";
+const SHARE: &str = "Compartilhe esta notícia com os seus contatos nas redes sociais.";
+
+fn sharing_layout(class: &str, column: &str, tools: &str, reverse: bool) -> String {
+    let text = format!(
+        "<div class='{column}'><p>{LEAD}</p>
+        <div class='share'><p>{SHARE}</p></div><p>{END}</p></div>"
+    );
+    let row = if reverse {
+        format!("{tools}{text}")
+    } else {
+        format!("{text}{tools}")
+    };
+    format!(
+        "<main><article><header><h1>Novos investimentos na indústria</h1></header>
+        <div class='{class}'>{row}</div></article>
+        <div class='author-bio'><p>{PROFILE}</p></div></main>"
+    )
+}
+
+#[test]
+fn the_share_rail_and_the_report_are_separate_columns() {
+    for (class, column, tools) in [
+        (
+            "grid__social_article",
+            "content__text_body",
+            "<div><ul id='links-social-fixed'><li><a href='/mail'>Email</a></li></ul></div>",
+        ),
+        (
+            "article-share-and-body",
+            "article-body",
+            "<share-button-set></share-button-set>",
+        ),
+        (
+            "story_and_share",
+            "post__body",
+            "<div class='share-buttons'><button>Send</button></div>",
+        ),
+        (
+            "story_with_share",
+            "post__body",
+            "<div class='share-buttons'><button>Send</button></div>",
+        ),
+        (
+            "post-social",
+            "post__body",
+            "<div class='share-buttons'><p>Compartilhe esta notícia com os seus contatos nas redes sociais.</p><button>Send</button></div>",
+        ),
+    ] {
+        for reverse in [false, true] {
+            let html = sharing_layout(class, column, tools, reverse);
+            assert_eq!(
+                parse(&html, "pt").text,
+                format!("{LEAD}\n\n{END}"),
+                "{class}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sharing_widget_cannot_promote_unrelated_or_restricted_text() {
+    // "with-share" is already an explicit layout suffix. Use an ambiguous
+    // compound here to test the separate control and article columns.
+    let page = sharing_layout(
+        "story_and_share",
+        "post__body",
+        "<share-button-set></share-button-set>",
+        true,
+    );
+    for html in [
+        page.replace("story_and_share", "share-buttons"),
+        page.replace("story_and_share", "story_and_share ad"),
+        page.replace("story_and_share", "story_and_share_related"),
+        page.replace("post__body", "story-links"),
+        page.replace("post__body", "post__body related"),
+        page.replace("<article>", "<article data-private='true'>"),
+        page.replace(
+            "class='post__body'",
+            "data-access='paid' class='post__body'",
+        ),
+        page.replace("class='post__body'", "hidden class='post__body'"),
+        page.replace(
+            "class='story_and_share'",
+            "data-sponsored='true' class='story_and_share'",
+        ),
+        page.replace("share-button-set", "div").replace(
+            "</div><div class='post__body'",
+            &format!("<p>{SHARE}</p></div><div class='post__body'"),
+        ),
+    ] {
+        let t = parse(&html, "pt").text;
+        assert!(!t.contains(LEAD) && !t.contains(END), "{html}");
+    }
+}
+
+#[test]
+fn sharing_tools_beside_a_semantic_column() {
+    let html = sharing_layout(
+        "social-article",
+        "prose",
+        "<div class='tools share-buttons'><p>Send this article to a friend.</p></div>",
+        false,
+    )
+    .replace("class='prose'", "itemprop='articleBody'");
+    assert_eq!(parse(&html, "pt").text, format!("{LEAD}\n\n{END}"));
+}
 #[test]
 fn completed_story_in_nested_layout_table() {
     let p="กนง.มีมติเอกฉันท์คงอัตราดอกเบี้ยนโยบายที่ 1% พร้อมคาดเศรษฐกิจไทยปี 69 โต 2.5% ปี 70 ขยายตัว 2.4% ก่อนเร่งเป็น 2.6% ในปี 71";
