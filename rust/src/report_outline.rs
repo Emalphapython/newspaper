@@ -160,3 +160,52 @@ pub(super) fn feature_column(column: ElementRef, block: &str) -> bool {
                     && !super::hidden(n, true, &empty, false, false)
             })
 }
+
+// Some editors wrap every text run in a div, even punctuation after bold
+// figures. Only join text-only runs immediately under the story heading.
+pub(super) fn fragmented_paragraph(e: ElementRef, headings: &[ElementRef], url: &str) -> bool {
+    let ([heading], Some(parent)) = (headings, e.parent().and_then(ElementRef::wrap)) else {
+        return false;
+    };
+    let Some(header) = parent.prev_siblings().find_map(ElementRef::wrap) else {
+        return false;
+    };
+    if !(header == *heading || heading.parent().is_some_and(|p| p.id() == header.id())) {
+        return false;
+    }
+    let excluded = |part: ElementRef| {
+        super::hidden_control(part)
+            || super::embedded::conflicting_region(part, url)
+            || matches!(part.value().name(), "menu" | "li" | "ul" | "ol")
+            || matches!(part.attr("role"), Some("menu" | "navigation"))
+    };
+    if excluded(e)
+        || e.ancestors().filter_map(ElementRef::wrap).any(excluded)
+        || excluded(header)
+        || excluded(*heading)
+    {
+        return false;
+    }
+    let run = |part: ElementRef| {
+        part.value().name() == "div"
+            && !excluded(part)
+            && part.child_elements().next().is_none()
+            && part.text().any(|t| !t.trim().is_empty())
+    };
+    let mut emphasized = false;
+    let mut plain = false;
+    for child in e.child_elements() {
+        if run(child) {
+            plain = true;
+        } else if matches!(child.value().name(), "strong" | "em" | "b" | "i")
+            && !excluded(child)
+            && child.child_elements().any(run)
+            && child.child_elements().all(run)
+        {
+            emphasized = true;
+        } else {
+            return false;
+        }
+    }
+    plain && emphasized
+}

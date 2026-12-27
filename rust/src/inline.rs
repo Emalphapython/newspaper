@@ -20,6 +20,10 @@ impl InlineText {
         self.context = context;
     }
 
+    pub(crate) fn push_run(&mut self, text: &str) {
+        self.raw.push_str(text);
+    }
+
     pub(crate) fn push_break(&mut self) {
         self.breaks.push(self.raw.len());
         self.raw.push(' ');

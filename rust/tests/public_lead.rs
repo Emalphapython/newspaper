@@ -112,3 +112,86 @@ fn inert_blurred_paywall_cannot_supply_body_or_caption() {
         LEAD
     );
 }
+
+#[test]
+fn visible_lead_under_headline_beats_a_hidden_subscription_offer() {
+    use emalpha_newspaper::parse_with_url;
+    let url = "https://news.example/transport";
+    let html = format!(
+        r#"<title>Bridge reopens</title><meta name="description" content="{LEAD}">
+        <script type="application/ld+json">{{"@type":"Article","mainEntityOfPage":{{"@id":"{url}"}},"headline":"Bridge reopens","description":"{LEAD}","isAccessibleForFree":false}}</script>
+        <div class="menu-content"><main><div><h1>Bridge reopens</h1><p class="lead">{LEAD}</p></div>
+        <section class="paywall"><div class="hidden paywall-content-fallback">
+        <ul><li>{PROMPT}</li><li>Subscribe to our service and receive unlimited access to all archives and digital tools.</li></ul>
+        </div></section></main></div>
+        <div class="hidden"><section class="paywall"><div class="hidden paywall-content-fallback">
+        <ul><li>{PROMPT}</li><li>Subscribe to our service and receive unlimited access to all archives and digital tools.</li></ul>
+        </div></section></div>"#
+    );
+    assert_eq!(parse_with_url(&html, url, "en").text, LEAD);
+    for bad in [
+        html.replace("<p class=\"lead\">", "<p class='lead' hidden>"),
+        html.replace(
+            "<p class=\"lead\">",
+            "<p class='lead' data-access='private'>",
+        ),
+        html.replace("<main>", "<main aria-hidden='true'>"),
+        html.replace("<main>", "<main class='subscriber-only'>"),
+        html.replace("<main>", "<main data-status='draft'>"),
+        html.replace("<main>", "<main data-visibility='hidden'>"),
+        html.replace("<main>", "<main class='fade-text'>"),
+        html.replace("class=\"lead\"", "class='lead fade-text'"),
+        html.replace("<main>", "<main data-deleted='true'>"),
+        html.replace("<main>", "<main role='link'>"),
+        html.replace(
+            "\"@type\":\"Article\"",
+            "\"@type\":\"Article\",\"isDeleted\":true",
+        ),
+        html.replacen(LEAD, "A different description", 1),
+        html.replace("<h1>Bridge", "<h1>Road"),
+        html.replace(url, "https://news.example/other"),
+        html.replace(&format!(r#"<p class="lead">{LEAD}</p>"#), ""),
+    ] {
+        assert!(parse_with_url(&bad, url, "en").text.is_empty(), "{bad}");
+    }
+}
+
+#[test]
+fn faded_restricted_copy_and_signup_benefits_do_not_count_as_a_story() {
+    let html = format!(
+        r#"<title>New routes</title><meta property="og:description" content="The authorities plan to expand the existing railway to ...">
+        <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false,"hasPart":{{"@type":"WebPageElement","isAccessibleForFree":false,"cssSelector":".copy"}}}}</script>
+        <article><h1>New routes</h1><div class="copy limited_summary">
+          The authorities plan to expand the existing railway to the capital.<div class="summary_fader"></div>
+        </div><section id="story_sign_up"><p>{PROMPT}</p>
+        <ul><li>Corporate research and the latest market prices.</li><li>All our printed and electronic editions and digital tools.</li></ul>
+        <button>Register</button></section></article>"#
+    );
+    for bad in [html.clone(), html.replace("<section ", "<section hidden ")] {
+        assert!(parse(&bad, "en").text.is_empty(), "{bad}");
+    }
+    let with_lead = html.replace("</h1>", &format!("</h1><p>{LEAD}</p>"));
+    assert_eq!(parse(&with_lead, "en").text, LEAD);
+    // The offer or the restricted continuation can repeat the public lead.
+    // A substring match must never erase that corroborated public paragraph.
+    for repeated in [
+        with_lead.replace(PROMPT, LEAD),
+        with_lead.replace(
+            "The authorities plan to expand the existing railway to the capital.",
+            LEAD,
+        ),
+        with_lead.replace(
+            PROMPT,
+            &format!("Read more reports like this. {LEAD} Join now."),
+        ),
+        with_lead.replace(
+            "The authorities plan",
+            &format!("Background. {LEAD} The authorities plan"),
+        ),
+    ] {
+        assert_eq!(parse(&repeated, "en").text, LEAD);
+    }
+    let report =
+        format!("<article><h1>Other routes</h1><p>{LEAD}</p><p>{LEAD}</p><p>{LEAD}</p></article>");
+    assert!(parse(&format!("{report}{html}"), "en").text.contains(LEAD));
+}
