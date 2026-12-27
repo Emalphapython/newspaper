@@ -1,10 +1,10 @@
-//! A placement scope around an article can contain both reporting and ad slots.
+//! Layout names can describe controls placed alongside the main report.
 use super::{named, open_graph, NOISE};
 use scraper::ElementRef;
 
 pub(super) fn editorial(e: ElementRef, token: &str) -> bool {
     if e.value().name() == "div" {
-        return article_grid(e, token) || story_column(e, token);
+        return article_grid(e, token) || story_column(e, token) || sharing_columns(e, token);
     }
     if e.value().name() == "section" {
         if let Some((base, region)) = token.split_once("--ads-") {
@@ -55,6 +55,83 @@ pub(super) fn editorial(e: ElementRef, token: &str) -> bool {
                 && p.id() != lead.id()
                 && p.text().flat_map(str::chars).nth(39).is_some()
         })
+}
+
+// A sharing rail and the actual article can be siblings in either order.
+// Exempt only their joint layout label. The rail, the body and any other
+// class on the layout still pass through the regular visibility checks.
+fn sharing_columns(layout: ElementRef, token: &str) -> bool {
+    let tool = |v: &str| matches!(v, "social" | "share");
+    let words = token.split(['-', '_']);
+    if !words.clone().any(tool)
+        || !words
+            .clone()
+            .any(|v| matches!(v, "article" | "story" | "post" | "body"))
+        || words.filter(|v| !tool(v)).any(|v| NOISE.is_match(v))
+    {
+        return false;
+    }
+    let mut columns = layout.child_elements();
+    let (Some(a), Some(b), None) = (columns.next(), columns.next(), columns.next()) else {
+        return false;
+    };
+    let body = |n: ElementRef| {
+        super::article_body(n)
+            || n.value()
+                .classes()
+                .any(|v| v.split(['-', '_']).any(|word| word == "body"))
+    };
+    let (report, rail) = match (body(a), body(b)) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => return false,
+    };
+    let label = |e: ElementRef| {
+        std::iter::once(e.value().name())
+            .chain(super::id_or_class(e))
+            .flat_map(str::split_ascii_whitespace)
+            .any(|s| s.split(['-', '_']).any(tool))
+    };
+    // A labelled widget may contain its own instructions. An unlabelled
+    // column with prose and a nested share button could be a second story.
+    let widget = label(rail);
+    let mut labelled = widget;
+    for (i, n) in rail.descendent_elements().enumerate() {
+        if i >= 128
+            || matches!(n.value().name(), "article" | "blockquote")
+            || (!widget && n.value().name() == "p")
+        {
+            return false;
+        }
+        labelled |= label(n);
+    }
+    if !labelled
+        || report
+            .descendent_elements()
+            .take(128)
+            .filter(|n| n.value().name() == "p")
+            .nth(1)
+            .is_none()
+    {
+        return false;
+    }
+    for n in [report, layout]
+        .into_iter()
+        .chain(layout.ancestors().take(8).filter_map(ElementRef::wrap))
+    {
+        if super::owner_layout::article_conflict(n, "") {
+            return false;
+        }
+        if n.value().name() == "article" {
+            return n
+                .descendent_elements()
+                .take(128)
+                .take_while(|e| *e != layout)
+                .any(|h| h.value().name() == "h1" && !super::hidden_control(h))
+                && super::article_access(layout, None) != Some(false);
+        }
+    }
+    false
 }
 
 // A regional ad setting can apply to the page layout. Confirm the same
