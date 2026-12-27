@@ -1,12 +1,14 @@
 """Offline public Article behavior beyond the scraper's extraction fields."""
+import os
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from newspaper import Article
+from newspaper import Article, Config, build_article
 from newspaper.outputformatters import OutputFormatter
 
 URL = "https://example.org/news/hello"
@@ -28,6 +30,67 @@ class ArticleAPI(unittest.TestCase):
             mock = guard.start()
             self.addCleanup(guard.stop)
             self.addCleanup(mock.assert_not_called)
+
+    def test_explicit_engine_is_local_to_each_article(self):
+        for factory in (Article, build_article):
+            with self.subTest(factory=factory):
+                config = Config()
+                config.parser_engine = "python"
+                a = factory(URL, config=config, parser_engine="rust", fetch_images=False)
+                self.assertEqual(config.parser_engine, "python")
+                b = factory(URL, config=config, parser_engine="python", fetch_images=False)
+                a.set_html(SAVED)
+                with patch.object(a.config.get_parser(), "fromstring",
+                                  side_effect=AssertionError("wrong engine")):
+                    a.parse()
+                self.assertTrue(a.text)
+                self.assertEqual(b.config.parser_engine, "python")
+
+    def test_unknown_engine_fails_before_download_but_allows_override(self):
+        for invalid in ("", "Rust", "typo"):
+            with self.subTest(engine=invalid), patch.dict(os.environ, NEWSPAPER_ENGINE=invalid):
+                with self.assertRaisesRegex(ValueError, "parser engine"):
+                    Article(URL)
+                a = Article(URL, fetch_images=False, parser_engine="python")
+                self.assertEqual(a.config.parser_engine, "python")
+                a.set_html(SAVED)
+                a.config.parser_engine = invalid
+                with self.assertRaisesRegex(ValueError, "parser engine"):
+                    a.parse()
+
+    def test_legacy_config_keeps_python_unless_overridden(self):
+        config = Config()
+        del config.parser_engine  # State saved by the pre-adapter fork.
+        a = Article(URL, config=config, fetch_images=False)
+        a.set_html(SAVED)
+        a.parse()
+        self.assertTrue(a.text)
+        self.assertEqual(a.config.parser_engine, "python")
+        b = Article(URL, config=config, parser_engine="rust", fetch_images=False)
+        self.assertEqual(b.config.parser_engine, "rust")
+        self.assertEqual(a.config.parser_engine, "python")
+
+    def test_late_compatibility_fields_use_the_original_page(self):
+        html = ('<link rel="canonical" href="/article"><meta name="author" content="Alice Green">'
+                '<article><p>The river will rise above the footbridge.</p><img src="/map.jpg"></article>')
+        for engine in ("python", "rust"):
+            with self.subTest(engine=engine):
+                a = parse(engine, html, fetch_images=False)
+                a.url = "https://changed.example/news"
+                a.config.MAX_AUTHORS = 0
+                a.set_html("<article>A new story</article>")
+                self.assertEqual(a.authors, ["Alice Green"])
+                self.assertEqual(a.canonical_link, "https://example.org/article")
+                self.assertEqual(a.images, {"https://example.org/map.jpg"})
+
+    def test_late_dom_preserves_caller_video_selection(self):
+        movie = SimpleNamespace(src="https://media.example/clip")
+        for engine in ("python", "rust"):
+            with self.subTest(engine=engine):
+                a = parse(engine, fetch_images=False)
+                a.set_movies([movie])
+                self.assertIsNotNone(a.clean_top_node)
+                self.assertEqual(a.movies, [movie.src])
 
     def test_validity_and_metadata_on_saved_html(self):
         old = parse("python", fetch_images=False)

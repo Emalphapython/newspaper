@@ -54,6 +54,8 @@ class Article(object):
 
         self.config = config or Configuration()
         self.config = extend_config(self.config, kwargs)
+        # A configuration error must fail before download or any retry.
+        self.config.checked_parser_engine()
 
         self.extractor = ContentExtractor(self.config)
 
@@ -73,32 +75,11 @@ class Article(object):
 
         self.title = title
 
-        # URL of the "best image" to represent this article
-        self.top_img = self.top_image = ''
-
-        # stores image provided by metadata
-        self.meta_img = ''
-
-        # All image urls in this article
-        self.imgs = self.images = []
-
-        # All videos in this article: youtube, vimeo, etc
-        self.movies = []
-
         # Body text from this article
         self.text = ''
 
         # `keywords` are extracted via nlp() from the body text
         self.keywords = []
-
-        # `meta_keywords` are extracted via parse() from <meta> tags
-        self.meta_keywords = []
-
-        # `tags` are also extracted via parse() from <meta> tags
-        self.tags = set()
-
-        # List of authors who have published the article, via parse()
-        self.authors = []
 
         self.publish_date = ''
 
@@ -116,11 +97,38 @@ class Article(object):
         self.download_state = ArticleDownloadState.NOT_STARTED
         self.download_exception_msg = None
 
-        # Meta description field in the HTML source
-        self.meta_description = ""
-
         # Meta language field in HTML source
         self.meta_lang = ""
+
+        # A property dict for users to store custom data.
+        self.additional_data = {}
+        self._reset_details()
+
+    def _reset_details(self):
+        """Initial values for fields that Rust callers can request lazily."""
+        # URL of the "best image" to represent this article
+        self.top_img = self.top_image = ''
+
+        # stores image provided by metadata
+        self.meta_img = ''
+
+        # All image urls in this article
+        self.imgs = self.images = []
+
+        # All videos in this article: youtube, vimeo, etc
+        self.movies = []
+
+        # `meta_keywords` are extracted via parse() from <meta> tags
+        self.meta_keywords = []
+
+        # `tags` are also extracted via parse() from <meta> tags
+        self.tags = set()
+
+        # List of authors who have published the article, via parse()
+        self.authors = []
+
+        # Meta description field in the HTML source
+        self.meta_description = ""
 
         # Meta favicon field in HTML source
         self.meta_favicon = ""
@@ -150,8 +158,13 @@ class Article(object):
         # cleaning operations, serves as an API if users need to query the DOM
         self.clean_doc = None
 
-        # A property dict for users to store custom data.
-        self.additional_data = {}
+    def __getattr__(self, name):
+        # Only Rust-parsed objects defer compatibility fields. Ordinary
+        # attribute reads, including the scraper's fields, never enter here.
+        if "_native_input" in self.__dict__:
+            from .native import load_field
+            return load_field(self, name)
+        raise AttributeError(name)
 
     def build(self):
         """Build a lone article from a URL independent of the source (newspaper).
@@ -211,7 +224,15 @@ class Article(object):
 
     def parse(self):
         self.throw_if_not_downloaded_verbose()
+        if self.config.checked_parser_engine() == 'rust':
+            from .native import parse_article
+            return parse_article(self)
 
+        if self.__dict__.pop("_native_input", None) is not None:
+            # Python only sets body fields when it finds nonempty content.
+            self.text = ""
+            self.article_html = ""
+            self._reset_details()
         self.doc = self.config.get_parser().fromstring(self.html)
         self.clean_doc = copy.deepcopy(self.doc)
 
@@ -289,25 +310,28 @@ class Article(object):
         self.release_resources()
 
     def fetch_images(self):
+        self._extract_images(self.url, allow_network=self.config.fetch_images)
+
+    def _extract_images(self, url, *, allow_network):
         if self.clean_doc is not None:
             meta_img_url = self.extractor.get_meta_img_url(
-                self.url, self.clean_doc)
+                url, self.clean_doc)
             self.set_meta_img(meta_img_url)
 
-            imgs = self.extractor.get_img_urls(self.url, self.clean_doc)
+            imgs = self.extractor.get_img_urls(url, self.clean_doc)
             if self.meta_img:
                 imgs.add(self.meta_img)
             self.set_imgs(imgs)
 
-        if self.clean_top_node is not None and not self.has_top_image():
+        if not self.has_top_image() and self.clean_top_node is not None:
             first_img = self.extractor.get_first_img_url(
-                self.url, self.clean_top_node)
-            if self.config.fetch_images:
+                url, self.clean_top_node)
+            if allow_network:
                 self.set_top_img(first_img)
             else:
                 self.set_top_img_no_check(first_img)
 
-        if not self.has_top_image() and self.config.fetch_images:
+        if not self.has_top_image() and allow_network:
             self.set_reddit_top_img()
 
     def has_top_image(self):
@@ -326,6 +350,8 @@ class Article(object):
         if not self.is_parsed:
             raise ArticleException('must parse article before checking \
                                     if it\'s body is valid!')
+        if self.clean_doc is None:
+            return False
         meta_type = self.extractor.get_meta_type(self.clean_doc)
         wordcount = self.text.split(' ')
         sentcount = self.text.split('.')
