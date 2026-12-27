@@ -53,3 +53,41 @@ fn discard_only_the_disclosure_after_reporting() {
         assert_eq!(parse(&html, "en").text, format!("{LEAD}\n\n{DETAIL}"));
     }
 }
+
+fn disclosure_page(body: &str) -> String {
+    format!(
+        r#"<main><h1>Annual results</h1>
+        <div class="article-body"><div>{body}</div></div>
+        <div class="faq"><p>Who prepares this report?</p></div>
+        <div class="legal-disclaimer"><div>{NOTICE}</div></div></main>"#
+    )
+}
+
+#[test]
+fn disclosure_cannot_outscore_a_separate_editorial_body() {
+    let body = format!("<h2>Key figures</h2><ul><li>Sales rose 17% to $9 million across all regional operations.</li></ul><p>{LEAD}</p><p>{DETAIL}</p>");
+    let page = disclosure_page(&body);
+    for html in [
+        page.clone(),
+        page.replace("class=\"article-body\"", "itemprop=\"articleBody\""),
+    ] {
+        let text = parse(&html, "en").text;
+        assert!(
+            text.contains("17%") && text.contains(LEAD) && text.contains(DETAIL),
+            "{text}"
+        );
+        assert!(!text.contains("general financial product advice"));
+    }
+}
+
+#[test]
+fn empty_or_hidden_article_is_not_evidence_for_the_faq() {
+    for body in [
+        String::new(),
+        format!("<div hidden><p>{LEAD}</p></div>"),
+        format!("<div data-status='draft'><p>{LEAD}</p></div>"),
+    ] {
+        let text = parse(&disclosure_page(&body), "en").text;
+        assert!(text.is_empty(), "{text}");
+    }
+}

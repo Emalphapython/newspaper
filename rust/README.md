@@ -68,14 +68,19 @@ can also supply the day when the numeric filename repeats that date. The ID
 does not supply a time of day. Numeric offsets are
 preserved. Ambiguous abbreviations such as IST produce a local time without an offset.
 
-## Recovering an empty article offline
+## Recovering an empty or clipped article offline
 
 `parse_with_url` can recover a missing body from a Next.js primary record,
 a Nuxt indexed news response, or an Arc Fusion story literal on a failed
 article layout. These readers require corroborating page and story metadata.
 They read data without executing scripts. Unknown routes, mismatched articles
-and detected access restrictions do not qualify. Existing nonempty text
-takes priority over these readers.
+and detected access restrictions do not qualify.
+
+For a clipped Arc Fusion article, the parser can continue the introduction
+from the publisher's public, published story. The URL, article ID, headline,
+access declarations and visible text must agree. A conflicting amount or
+negation keeps the original selection. A video caption alone cannot identify
+the story. This path also works on saved HTML without a network connection.
 
 When a body is still empty, `inspect(html, url, language)` returns the article
 and at most one unambiguous same-origin HTTPS JSON alternate declared in
@@ -243,6 +248,17 @@ Use `cargo test --locked --test streamed --test free_stream --test explicit_free
 for stream and access controls. Use `cargo test --locked --test anchors
 --test story_wrappers --test recovered_quality --test prose_modules` for
 misnested links, layout filters and multi-section stories.
+
+R29R preserves reporting even when it shares a page with ads or financial
+disclosures. A recognized signup prompt or disclosure alone must leave the
+body empty so callers can retry. The parser does not rank the business
+relevance of a story. Run these offline checks for the selection boundaries.
+
+```sh
+cargo test --locked --test prompt_competition --test standalone_widgets \
+  --test disclaimer --test fusion_story --test list_articles \
+  --test login_panel --test staged_story
+```
 
 ## Offline verification
 

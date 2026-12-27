@@ -29,14 +29,14 @@ fn words(e: ElementRef) -> String {
 }
 
 // Short items rarely look like prose on their own. A colon at the end of
-// the selected report can introduce them. Require the final two paragraphs
-// in the same container, followed directly by one unlinked list.
+// the selected report can introduce them. Verify the preceding selection
+// and require a single adjacent, unlinked list.
 pub(super) fn final_list(doc: &Html, url: &str, body: &mut String) {
     let Some((before, cue)) = body.rsplit_once("\n\n") else {
         return;
     };
     let previous = before.rsplit("\n\n").next().unwrap_or_default();
-    if cue.chars().nth(19).is_none() || previous.chars().nth(39).is_none() {
+    if cue.chars().nth(19).is_none() {
         return;
     }
     let blocked = |e: ElementRef| {
@@ -60,23 +60,54 @@ pub(super) fn final_list(doc: &Html, url: &str, body: &mut String) {
             .descendent_elements()
             .chain(lead.ancestors().filter_map(ElementRef::wrap))
             .any(blocked)
-        || !lead
-            .prev_siblings()
-            .filter_map(ElementRef::wrap)
-            .find(|e| e.value().name() == "p")
-            .is_some_and(|p| words(p) == previous && !blocked(p))
     {
         return;
     }
-    let Some(list) = lead
-        .next_siblings()
-        .find(|n| {
-            n.value().is_element() || n.value().as_text().is_some_and(|s| !s.trim().is_empty())
-        })
-        .and_then(ElementRef::wrap)
-    else {
-        return;
+    fn content(n: &ego_tree::NodeRef<'_, scraper::Node>) -> bool {
+        n.value().is_element() || n.value().as_text().is_some_and(|s| !s.trim().is_empty())
+    }
+    fn sole_child(wrapper: ElementRef) -> Option<ElementRef> {
+        let mut nodes = wrapper.children().filter(content);
+        let child = ElementRef::wrap(nodes.next()?)?;
+        (wrapper.value().name() == "div" && nodes.next().is_none()).then_some(child)
+    }
+    let adjacent = || {
+        if let Some(next) = lead.next_siblings().find(content) {
+            previous.chars().nth(39)?;
+            let p = lead
+                .prev_siblings()
+                .filter_map(ElementRef::wrap)
+                .find(|e| e.value().name() == "p")?;
+            return ElementRef::wrap(next).filter(|_| words(p) == previous && !blocked(p));
+        }
+        // Some editors wrap each paragraph and list in a separate div.
+        // Require the entire preceding list to be in the selected report.
+        let wrapper = lead.parent().and_then(ElementRef::wrap)?;
+        let prior = ElementRef::wrap(wrapper.prev_siblings().find(content)?)?;
+        let next = ElementRef::wrap(wrapper.next_siblings().find(content)?)?;
+        let first = sole_child(prior)?;
+        let second = sole_child(next)?;
+        let mut selected = before.rsplit("\n\n");
+        if sole_child(wrapper)? != lead
+            || blocked(prior)
+            || blocked(next)
+            || blocked(first)
+            || first.value().name() != second.value().name()
+            || first.child_elements().nth(2).is_none()
+            || first
+                .children()
+                .rev()
+                .filter_map(ElementRef::wrap)
+                .any(|item| {
+                    item.value().name() != "li"
+                        || selected.next().is_none_or(|line| words(item) != line)
+                })
+        {
+            return None;
+        }
+        Some(second)
     };
+    let Some(list) = adjacent() else { return };
     if !matches!(list.value().name(), "ul" | "ol")
         || blocked(list)
         || list

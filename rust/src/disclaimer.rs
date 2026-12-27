@@ -91,6 +91,32 @@ fn financial_notice(text: &str) -> bool {
         })
 }
 
+// A long disclosure can beat a whole article on prose density. Only
+// exclude a complete, recognized notice next to an explicit story body.
+pub(super) fn competing_panel(panel: ElementRef) -> bool {
+    fn excluded(e: ElementRef) -> bool {
+        super::unrelated_detail(e) || super::embedded::conflicting_labels(e, "")
+    }
+    let has_story = panel.prev_siblings().filter_map(ElementRef::wrap).any(|e| {
+        (super::article_body(e) || super::named(e, "article-body"))
+            && !excluded(e)
+            && !super::filtered_text(e, excluded).is_empty()
+    });
+    if !has_story {
+        return false;
+    }
+    let text = panel
+        .descendent_elements()
+        .filter(|p| matches!(p.value().name(), "p" | "li" | "blockquote"))
+        .map(|p| super::normalize(&p.text().collect::<String>()))
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    text.starts_with(OPEN)
+        && text.ends_with("without our prior consent.")
+        && financial_notice(&text)
+}
+
 fn adjacent_story(doc: &Html, notice: &str) -> Option<String> {
     let empty = HashSet::new();
     let visible = |e| !hidden(e, false, &empty, false, false) && !access_marker(e);

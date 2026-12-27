@@ -4,7 +4,7 @@ use scraper::ElementRef;
 
 pub(super) fn editorial(e: ElementRef, token: &str) -> bool {
     if e.value().name() == "div" {
-        return article_grid(e, token);
+        return article_grid(e, token) || story_column(e, token);
     }
     if !matches!(
         token,
@@ -96,4 +96,67 @@ fn article_grid(e: ElementRef, token: &str) -> bool {
                             .is_some()
                 })
         })
+}
+
+// An ad placement class can label a whole story column. Require the
+// publisher's own summary in the lead and separate reporting beneath it.
+// Other class tokens, nested slots and visibility are still checked.
+fn story_column(e: ElementRef, token: &str) -> bool {
+    if !token.contains("ad") {
+        return false;
+    }
+    let mut placement = false;
+    for word in token.split(['-', '_']) {
+        match word {
+            "ad" | "ads" => placement = true,
+            _ if NOISE.is_match(word) => return false,
+            _ => (),
+        }
+    }
+    if !placement {
+        return false;
+    }
+    let mut nodes = e.descendent_elements();
+    let Some(lead) = nodes
+        .by_ref()
+        .take(32)
+        .find(|n| matches!(n.value().name(), "h2" | "p"))
+    else {
+        return false;
+    };
+    let Some(root) = e.ancestors().filter_map(ElementRef::wrap).last() else {
+        return false;
+    };
+    let Some(summary) = open_graph(root, "og:description") else {
+        return false;
+    };
+    let excluded = |n: ElementRef<'_>| {
+        super::hidden_control(n)
+            || super::embedded::conflicting_region(n, "")
+            || n.value().name() == "template"
+    };
+    let key = |s: &str| super::normalize(s).replace(['“', '”'], "\"");
+    if summary.chars().nth(39).is_none()
+        || open_graph(root, "og:type") != Some("article")
+        || key(&super::filtered_text(lead, excluded)) != key(summary)
+    {
+        return false;
+    }
+    // The enclosing article must actually own the matched lead.
+    for node in std::iter::once(lead).chain(lead.ancestors().filter_map(ElementRef::wrap)) {
+        if excluded(node) {
+            return false;
+        }
+        if node.value().name() == "article" {
+            return e.ancestors().any(|a| a.id() == node.id())
+                && nodes
+                    .filter(|n| {
+                        n.value().name() == "p" && n.text().flat_map(str::chars).nth(39).is_some()
+                    })
+                    .nth(1)
+                    .is_some()
+                && super::article_access(e, None) != Some(false);
+        }
+    }
+    false
 }

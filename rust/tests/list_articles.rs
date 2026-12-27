@@ -59,3 +59,56 @@ fn long_prose_split_across_list_items() {
         [vec![first; 5], vec![last; 3]].concat().join("\n\n")
     );
 }
+
+#[test]
+fn a_second_wrapped_list_completes_the_report() {
+    let cue = INTRO.replace("hazards", "<a href='/safety'>hazards</a>");
+    let list = format!("<div><ul><li>{}</li></ul></div>", HAZARDS.join("</li><li>"));
+    let page = format!(
+        "<div id='story-body'><div><p>{START}</p></div><div><p>{WARNING}</p></div>\
+         <div><p>The first signs of activity included:</p></div>\
+         <div><ul><li>Steam</li><li>Ash</li><li>Tremors</li></ul></div>\
+         <div><p>{cue}</p></div>{list}<div><h2>Read more</h2></div></div>"
+    );
+    let prefix = format!("{START}\n\n{WARNING}\n\nThe first signs of activity included:\n\nSteam\n\nAsh\n\nTremors\n\n{INTRO}");
+    assert_eq!(
+        parse(&page, "en").text,
+        format!("{prefix}\n\n{}", HAZARDS.join("\n\n"))
+    );
+    for invalid in [
+        list.replace("<div>", "<div data-access='private'>"),
+        list.replace("<div>", "<div hidden>"),
+        list.replace("<div>", "<div class='related'>"),
+        list.replace("<div>", "<div>Other stories"),
+        list.replace("Ashfall", "<a href='/other'>Ashfall</a>"),
+        format!("<h2>Other stories</h2>{list}"),
+    ] {
+        assert_eq!(parse(&page.replace(&list, &invalid), "en").text, prefix);
+    }
+}
+
+#[test]
+fn a_separate_list_article_must_not_replace_the_prose_it_follows() {
+    let other = "<article><div><ul><li>Emergency brakes</li><li>Automatic alarms</li><li>First aid kits</li></ul></div></article>";
+    let first = "The new train will begin service across the country next month.";
+    let fact = "The operator has introduced several new features for passengers.";
+    let body = format!(
+        "<div><p>{first}</p></div><div><p>{fact}</p></div>\
+        <div><p>The following features are included:</p></div>\
+        <div><ul><li>Luggage racks</li><li>USB outlets</li><li>Folding tables</li></ul></div>\
+        <div><p>The following safety features are included:</p></div>"
+    );
+    for label in ["story-body", "article-body"] {
+        let report = format!("<div id='{label}'>{body}</div>");
+        let text = parse(&format!("{report}{other}"), "en").text;
+        assert!(
+            text.contains(first) && text.contains(fact) && text.contains("Folding tables"),
+            "{text}"
+        );
+        assert!(!text.contains("Emergency brakes"));
+        assert!(parse(&format!("<div hidden>{report}</div>{other}"), "en")
+            .text
+            .contains("Emergency brakes"));
+    }
+    assert!(parse(other, "en").text.contains("Emergency brakes"));
+}

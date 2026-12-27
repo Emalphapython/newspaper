@@ -57,3 +57,47 @@ pub(super) fn directory_panel(panel: ElementRef) -> bool {
             .map(|e| e.value().name())
             .eq(["table"])
 }
+
+// A table of contents can tie otherwise independent panels to one story.
+// Share the key only among the listed sections, leaving surrounding widgets out.
+pub(super) fn section_key(doc: &super::Html, panel: ElementRef) -> Option<super::NodeId> {
+    fn numbered(e: ElementRef) -> bool {
+        e.attr("id").is_some_and(|id| id.parse::<u64>().is_ok())
+            && matches!(e.value().name(), "div" | "section")
+    }
+    if !numbered(panel) {
+        return None;
+    }
+    let group = panel.parent().and_then(ElementRef::wrap)?;
+    let index = group.prev_siblings().take(8).find_map(ElementRef::wrap)?;
+    if group.child_elements().nth(32).is_some() {
+        return None;
+    }
+    let mut entries = index
+        .descendent_elements()
+        .take(128)
+        .filter(|e| e.value().name() == "a");
+    let mut sections = group.child_elements().filter(|s| numbered(*s));
+    let first = sections.next()?;
+    let second = sections.next()?;
+    for section in [first, second].into_iter().chain(sections) {
+        let link = entries.next()?;
+        let heading = section
+            .descendent_elements()
+            .take(6)
+            .find(|e| e.value().name() == "h2")?;
+        let label = super::normalize(&link.text().collect::<String>());
+        if link
+            .attr("href")
+            .is_some_and(|href| href.strip_prefix('#') != section.attr("id"))
+            || super::embedded::conflicting_region(section, "")
+            || label.is_empty()
+            || label != super::normalize(&heading.text().collect::<String>())
+        {
+            return None;
+        }
+    }
+    (entries.next().is_none()
+        && super::open_graph(doc.root_element(), "og:type") == Some("article"))
+    .then_some(first.id())
+}
