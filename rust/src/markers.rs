@@ -69,6 +69,7 @@ layout_markers! {
     ads_branding: "ads-branding",
     ad_columns: "vertical-ad-con" | "horizontal-ad-con",
     post_body: "post-body",
+    comment_body: "comment_body_" | "comment-body-",
     company_about_company_about_container: "CompanyAbout_company_about_container__",
     inert: "inert",
     data_story_source: "data-story-source",
