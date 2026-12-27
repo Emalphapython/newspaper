@@ -6139,6 +6139,7 @@ fn select_body(
     retry: bool,
     heading: Option<&str>,
     preferred: Option<NodeId>,
+    page: Option<(ElementRef, &str)>,
     completed: &HashSet<&str>,
 ) -> String {
     // A list of clipped stories can collectively outscore a full article.
@@ -6217,7 +6218,14 @@ fn select_body(
     // An unmarked panel can accumulate more points than the story. Only
     // reconsider already scored, visible content confirmed by the publisher.
     let (id, article, body) = if article.is_none() && body.is_none() {
-        confirmed_story(&passages, doc, id).unwrap_or((id, article, body))
+        if let Some((group, owner)) = page
+            .and_then(|(h, url)| story_focus::linked_neighbor(&passages, doc, element(id)?, h, url))
+        {
+            passages.retain(|p| p.article == Some(owner) && p.groups.contains(&group));
+            (group, Some(owner), None)
+        } else {
+            confirmed_story(&passages, doc, id).unwrap_or((id, article, body))
+        }
     } else {
         (id, article, body)
     };
@@ -12914,6 +12922,9 @@ fn parse_page(
                 retry,
                 (article_page && !h1.is_empty()).then_some(&h1),
                 preferred,
+                matched_heading
+                    .filter(|_| article_page && headings.len() == 1)
+                    .map(|h| (h, url)),
                 segments,
             )
         });

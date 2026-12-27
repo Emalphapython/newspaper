@@ -394,6 +394,25 @@ These checks select visible reporting without rating its investment relevance.
 cargo test --locked --test stream_assets --test stream_summary --test story_identity --test report_outline
 ```
 
+R30 addresses pages that append a longer story below the requested one.
+When the leading candidate is an unmarked block in another section,
+look for a link from the requested article to that section's exact heading.
+The destination must identify another page. Verify the opening against
+the publisher's headline and two distinct visible paragraphs. Keep the
+normal selection if the second section appears to be a continuation, if
+the publisher's records disagree or if the verified text is split across
+groups. Only the verified group can replace the original winner. The
+publisher's script supplies evidence without supplying output text.
+
+The regression covers a short report beside a longer sports story,
+including Spanish, Korean and Japanese. Its controls keep a subsequent
+court ruling when it belongs to the same article. Reordering the sections
+or adding a third unrelated block must preserve the requested report.
+
+```sh
+cargo test --locked --test story_identity
+```
+
 ## Offline verification
 
 From the repository root with the extension and Python dependencies installed:

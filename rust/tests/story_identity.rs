@@ -444,3 +444,190 @@ fn weak_or_conflicting_identity_preserves_the_full_story() {
         assert!(parse(&html, "en").text.contains(DISTRACTOR), "{html}");
     }
 }
+
+// Infinite scroll can demote every later headline to H2, with no <article>
+// around the later stories. Text in the metadata is evidence only.
+fn scrolling_page(name: &str, a: &str, b: &str, other: &str, reversed: bool) -> String {
+    let target = format!(
+        "<section><div><header><div><h1>{name}</h1></div><h2>Latest update on lending</h2></header>
+         <article><div><p>{a}</p><p>{b}</p><a href='/baseball'>Local baseball club wins this year's championship</a></div></article></div></section>"
+    );
+    let extra = format!(
+        "<section><div><header><h2>Local baseball club wins this year's championship</h2></header>
+         <div>{}</div></div></section>",
+        format!("<p>{other}</p>").repeat(12)
+    );
+    let parts = if reversed {
+        extra + &target
+    } else {
+        target + &extra
+    };
+    format!(
+        r#"<title>{name} | Daily</title>
+        <meta property="og:type" content="article"><meta property="og:title" content="{name}">
+        <meta property="og:url" content="{STORY_URL}">
+        <script type="application/ld+json">{{"@type":"NewsArticle","mainEntityOfPage":{{"@id":"{STORY_URL}"}},"headline":"{name}","articleBody":"{a} {b} UNPUBLISHED_NOTE"}}</script>
+        <main>{parts}</main>"#
+    )
+}
+
+#[test]
+fn a_longer_following_section_cannot_steal_the_headline() {
+    for reverse in [false, true] {
+        let page = scrolling_page(TITLE, A, B, DISTRACTOR, reverse);
+        let parsed = parse_with_url(&page, STORY_URL, "en");
+        assert_eq!(parsed.title, TITLE);
+        assert_eq!(parsed.text, format!("{A}\n\n{B}"));
+    }
+}
+
+#[test]
+fn a_corroborated_headline_can_own_a_separate_spanish_body() {
+    let name = "Se abre una nueva convocatoria para docentes en la capital";
+    let a = "La secretaría de educación anunció el lunes que este año se abrirán ochenta plazas en la capital.";
+    let b = "Las solicitudes se recibirán hasta el viernes y los resultados se publicarán durante el próximo mes.";
+    let other = "La selección de béisbol ganó la final del campeonato con una carrera en la novena entrada.";
+    let page = scrolling_page(name, a, b, other, false);
+    assert_eq!(
+        parse_with_url(&page, STORY_URL, "es").text,
+        format!("{a}\n\n{b}")
+    );
+}
+
+#[test]
+fn a_continuation_or_conflicting_record_still_competes() {
+    let page = scrolling_page(TITLE, A, B, DISTRACTOR, false);
+    for html in [
+        page.replace("UNPUBLISHED_NOTE", DISTRACTOR),
+        page.replace(&format!("{A} {B}"), A),
+        page.replace(
+            &format!("\"@id\":\"{STORY_URL}\""),
+            "\"@id\":\"https://daily.example/elsewhere\"",
+        ),
+        page.replace("<article>", "<article data-story-url='/another-story'>"),
+    ] {
+        assert_ne!(html, page);
+        let parsed = parse_with_url(&html, STORY_URL, "en");
+        assert!(parsed.text.contains(DISTRACTOR), "{}", parsed.text);
+        assert!(!parsed.text.contains("UNPUBLISHED_NOTE"));
+    }
+}
+
+#[test]
+fn an_update_or_a_private_teaser_cannot_displace_visible_reporting() {
+    let update =
+        "A court later suspended the rate cut, so banks have to keep charging the old rate.";
+    let page = scrolling_page(TITLE, A, B, update, false);
+    for untouched in [
+        page.replace("href='/baseball'", "href='/loans#more'"),
+        page.replace("href='/baseball'", "href='/loans?share=1'"),
+        page.replace("href='/baseball'", "href='https://other.example/baseball'"),
+        page.replace("<main>", "<base href='https://other.example/'><main>"),
+        page.replace("<header><h2>Local", "<header><h2 hidden>Local"),
+        page.replace("<header><h2>Local", "<header><h2>Other"),
+        page.replace("<article><div>", "<article><div data-private='true'>"),
+        page.replace("<article><div>", "<article><div data-page-url='/elsewhere'>"),
+        page.replace(&format!("<p>{A}</p>"), &format!("<p><span data-status='draft'>{A}</span></p>")),
+        page.replace("<section><div><header><div>", "<section data-story-url='/elsewhere'><div><header><div>"),
+        page.replace("<h1>", "<h1><a href='/elsewhere'>").replace("</h1>", "</a></h1>"),
+        page.replace("</article>", "<p data-status='draft'>A confidential notice to all parties concerning the outcome of the hearing and the vote.</p></article>"),
+        page.replace("Local baseball club wins this year's championship", TITLE),
+        page.replace(&format!("<p>{update}</p>"), &format!("<p>{A} More news follows.</p><p>{update}</p>")),
+    ] {
+        assert_ne!(untouched, page);
+        let parsed = parse_with_url(&untouched, STORY_URL, "en");
+        assert!(parsed.text.contains(update), "{untouched}");
+        assert!(!parsed.text.contains("UNPUBLISHED_NOTE"));
+    }
+}
+
+#[test]
+fn resolving_a_linked_story_does_not_promote_an_unrelated_panel() {
+    let page = scrolling_page(TITLE, A, B, DISTRACTOR, false);
+    let panel =
+        "<p>Another longer panel displays a draft report about the sale of the city hospital.</p>"
+            .repeat(7);
+    let h = page.replace(
+        "</main>",
+        &format!("<section data-status='draft'>{panel}</section></main>"),
+    );
+    let parsed = parse_with_url(&h, STORY_URL, "en");
+    assert_eq!(parsed.text, format!("{A}\n\n{B}"));
+}
+
+#[test]
+fn a_dateline_may_precede_the_opening_in_an_updated_copy() {
+    let update = "The court issued an emergency injunction blocking the rate cut until the legal challenge is resolved.";
+    let page = scrolling_page(TITLE, A, B, update, false);
+    for revised in [
+        page.replacen(
+            &format!("<p>{update}"),
+            &format!("<p>UPDATED | {A} More follows.</p><p>{update}"),
+            1,
+        ),
+        page.replace("UNPUBLISHED_NOTE", &update.replace(' ', "  ")),
+        page.replace(
+            "<section><div><header><h2>",
+            "<section itemprop='articleBody'><div><header><h2>",
+        ),
+        page.replace("href='/baseball'", "rel='next' href='/baseball'"),
+    ] {
+        assert_ne!(revised, page);
+        assert!(
+            parse_with_url(&revised, STORY_URL, "en")
+                .text
+                .contains(update),
+            "{revised}"
+        );
+    }
+}
+
+#[test]
+fn a_link_is_not_enough_to_exclude_a_second_page_or_a_revised_lead() {
+    let ruling = "An injunction now prevents any reduction of the rate while the appeal remains before the court.";
+    let page = scrolling_page(TITLE, A, B, ruling, false);
+    let start = format!("<div><p>{ruling}</p>");
+    for continuation in [
+        page.replacen(
+            &start,
+            &format!("<div><p>{A}</p><p>{B}</p></div>{start}"),
+            1,
+        ),
+        page.replace(
+            &start,
+            &format!("<div data-page-url='{STORY_URL}'><p>{ruling}</p>"),
+        ),
+        page.replace(
+            "<main>",
+            "<link rel='next' href='https://daily.example/baseball'><main>",
+        ),
+        page.replace("href='/baseball'", "href='/loans/2/'"),
+    ] {
+        assert_ne!(continuation, page);
+        let parsed = parse_with_url(&continuation, STORY_URL, "en");
+        assert!(parsed.text.contains(ruling), "{}", parsed.text);
+    }
+}
+
+#[test]
+fn safe_link_relations_and_compact_scripts_keep_the_requested_prose() {
+    for (language, name, a, b, other, related) in [
+        ("ja",
+        "銀行が新規融資の金利引き下げを発表",
+        "銀行は月曜日に東京都内で記者会見を開き、新規融資の金利を来年から引き下げる方針を発表した。",
+        "今回の変更は住宅を購入する人の負担を減らすためのもので、すでに契約した人の金利は変わらない。",
+        "地元の野球チームが全国大会の決勝で逆転勝利を収め、市民は駅前の広場で選手たちの帰りを待った。",
+        "地元の野球チームが全国大会で初優勝"),
+        ("ko",
+        "중앙은행이 다음 달부터 기준금리 인하를 결정했다",
+        "중앙은행은 오늘 오전 서울에서 회의를 열고 다음 달부터 기준금리를 내리기로 결정했다.",
+        "이번 결정은 새로 대출을 받는 가구에 적용되며 이미 체결한 계약의 조건은 그대로 유지된다.",
+        "우리 지역의 야구팀이 어제 열린 전국 대회 결승에서 역전승을 거두며 처음으로 우승했다.",
+        "지역 야구팀 전국 대회 첫 우승"),
+    ] {
+        let page = scrolling_page(name, a, b, other, false)
+            .replace("Local baseball club wins this year's championship", related)
+            .replace("href='/baseball'", "rel='noopener noreferrer' href='/baseball'");
+        assert_eq!(parse_with_url(&page, STORY_URL, language).text, format!("{a}\n\n{b}"));
+    }
+}
