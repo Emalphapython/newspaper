@@ -2,6 +2,164 @@
 // corroboration of the headline and the opening before changing the winner.
 use super::*;
 
+// Infinite-scroll pages sometimes mark only the requested story as an
+// article. A separate H2 is evidence for another story only when this
+// article also links that exact headline to a different page.
+pub(super) fn linked_neighbor(
+    rows: &[Passage],
+    doc: &Html,
+    winner: ElementRef,
+    heading: ElementRef,
+    url: &str,
+) -> Option<(NodeId, NodeId)> {
+    let (owner, _) = headline_article(heading)?;
+    let element = |id| doc.tree.get(id).and_then(ElementRef::wrap);
+    let here = story_section(heading)?;
+    let there = story_section(winner)?;
+    if here == there || here.parent() != there.parent() {
+        return None;
+    }
+    // A marked continuation or another explicitly identified body takes
+    // precedence over clues from the section heading.
+    if std::iter::once(winner)
+        .chain(winner.ancestors().filter_map(ElementRef::wrap))
+        .any(|n| {
+            article_body(n)
+                || [
+                    "data-article-id",
+                    "itemid",
+                    "data-page-url",
+                    "data-story-url",
+                    "data-url",
+                ]
+                .iter()
+                .any(|k| n.attr(k).is_some())
+        })
+    {
+        return None;
+    }
+    let other = there
+        .descendent_elements()
+        .find(|n| matches!(n.value().name(), "p" | "h1" | "h2"))?;
+    if other.value().name() != "h2"
+        || !corroborating_node(other, url, true)
+        || !corroborating_node(heading, url, true)
+    {
+        return None;
+    }
+    let title = normalize(&other.text().collect::<String>());
+    title.chars().nth(11)?;
+    let mut prose = rows.iter().filter(|p| {
+        p.article == Some(owner)
+            && p.paragraph
+            && p.score > 0
+            && p.unlinked
+            && p.text.chars().nth(39).is_some()
+    });
+    let lead = prose.next()?;
+    let second = prose.find(|p| p.text != lead.text)?;
+    let group = element(*lead.groups.first()?)?;
+    if second.groups.first() != lead.groups.first() || story_section(group)? != here {
+        return None;
+    }
+    let root = doc.root_element();
+    if !links_elsewhere(root, group, &title, url) || !corroborating_node(group, url, false) {
+        return None;
+    }
+    let name = embedded::unique_meta(root, url, "og:title")?;
+    if title == name || embedded::disputed_publication_with(root, url, &["isMembersOnly"]) {
+        return None;
+    }
+    let embedded::ArticleRecord::Single(Some(body)) = embedded::matching_report(doc, name, url)
+    else {
+        return None;
+    };
+    // Use script text only as corroboration. Bound the total search work.
+    let body = normalize(&body.replace("&nbsp;", " "));
+    if body.len().saturating_mul(rows.len()) > 8 * 1024 * 1024
+        || !body.contains(&lead.text)
+        || !body.contains(&second.text)
+    {
+        return None;
+    }
+    for p in rows {
+        if p.article == Some(owner) {
+            if p.paragraph
+                && p.score > 0
+                && !p.groups.contains(&group.id())
+                && !heading_tag(element(p.id)?.value().name())
+            {
+                return None;
+            }
+        } else if !p.text.is_empty()
+            && p.text != title
+            && (p.text.contains(&lead.text)
+                || p.text.contains(&second.text)
+                || body.contains(&p.text)
+                || p.text == name)
+            && story_section(element(p.id)?) == Some(there)
+        {
+            // An updated copy can repeat the opening outside the winning block.
+            return None;
+        }
+    }
+    Some((group.id(), owner))
+}
+
+fn story_section(node: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    node.ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|v| v.value().name() == "section")
+}
+
+fn corroborating_node(e: ElementRef, url: &str, heading: bool) -> bool {
+    e.descendants()
+        .chain(e.ancestors())
+        .filter_map(ElementRef::wrap)
+        .all(|n| {
+            (!heading || n.value().name() != "a")
+                && !owner_layout::article_conflict(n, url)
+                && n.attr("data-story-url").is_none_or(|v| v == url)
+        })
+}
+
+fn links_elsewhere(root: ElementRef, group: ElementRef, title: &str, url: &str) -> bool {
+    let Ok(page) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(link) = group
+        .descendent_elements()
+        .find(|e| e.value().name() == "a" && normalize(&e.text().collect::<String>()) == title)
+    else {
+        return false;
+    };
+    let Some(to) = linked_destination(&page, link) else {
+        return false;
+    };
+    let continuation = |link: ElementRef| {
+        link.attr("rel").is_some_and(|v| {
+            v.split_ascii_whitespace().any(|r| {
+                matches!(
+                    r.to_ascii_lowercase().as_str(),
+                    "next" | "prev" | "alternate" | "amphtml" | "canonical"
+                )
+            })
+        })
+    };
+    // Query variants, fragments and continuations can be the same story.
+    !to.path()
+        .strip_prefix(page.path().trim_end_matches('/'))
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        && !continuation(link)
+        && link.attr("download").is_none()
+        && !root.descendent_elements().any(|e| {
+            e.value().name() == "base"
+                || e.value().name() == "link"
+                    && continuation(e)
+                    && linked_destination(&page, e).as_ref() == Some(&to)
+        })
+}
+
 // A second article loaded on scroll can have no headline of its own. Its
 // length is a poor signal when the page title identifies another article.
 pub(super) fn page_article<'a>(
