@@ -28,6 +28,7 @@ mod photo_reports;
 mod price_rows;
 mod public_previews;
 mod quote_header;
+mod reading;
 mod recovery;
 mod render_hint;
 pub use render_hint::{diagnose, should_render, RenderDecision};
@@ -998,31 +999,6 @@ fn sidebar_post(doc: &Html) -> Option<String> {
     )
     .text;
     (story.contains(&lead) && story.contains("\n\n")).then_some(story)
-}
-
-fn reading_region(e: ElementRef) -> bool {
-    e.value().name() == "div"
-        && (named(e, "v_news_content")
-            || named(e, "arti_txt")
-            || named(e, "detail-body")
-                && named(e, "para")
-                && e.parent()
-                    .and_then(ElementRef::wrap)
-                    .is_some_and(|p| named(p, "board-detail")))
-}
-
-// Some content systems use a form for page navigation. Keep suppressing
-// the form itself and accept only a labeled reading region inside it.
-fn reading_form(form: ElementRef) -> bool {
-    let mut reading = false;
-    for e in form.descendants().filter_map(ElementRef::wrap) {
-        match e.value().name() {
-            "input" if e.attr("type") != Some("hidden") => return false,
-            "select" | "textarea" => return false,
-            _ => reading |= reading_region(e),
-        }
-    }
-    reading
 }
 
 fn site_setting(e: ElementRef, token: &str) -> bool {
@@ -3198,7 +3174,7 @@ fn hidden_except_svg(
                                 && !caption_column(e)
                                 && !(named(e, "text-start")
                                     && e.child_elements().any(|v| named(v, "article_post")))
-                                && !(retry && named(e, "detail-body") && reading_region(e))
+                                && !(retry && named(e, "detail-body") && reading::region(e))
                                 && v.split_ascii_whitespace().any(|t| {
                                     CAPTION.is_match(t)
                                         && !(t == "flw-article-image-caption" && widget_catalog(e))
@@ -6815,7 +6791,7 @@ fn select_body(
             });
         let layout_story = site
             || body.and_then(element).is_some_and(|e| {
-                reading_region(e)
+                reading::region(e)
                     || layout_body(e)
                     || e.ancestors()
                         .filter_map(ElementRef::wrap)
@@ -9133,6 +9109,11 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = text;
         }
     }
+    if article.text.is_empty() && markers.visibility && !*recovery_blocked && !access_denied(html) {
+        if let Some(text) = public_previews::loading_lead(&doc, url, &article.title) {
+            article.text = text;
+        }
+    }
     if article.text.is_empty()
         && (article.title.ends_with("...") || article.title.ends_with('…'))
         && !*recovery_blocked
@@ -11217,6 +11198,9 @@ fn grouped_article_body(e: ElementRef) -> bool {
         return true;
     }
     if e.value().name() == "div" {
+        if reading::column(e) {
+            return true;
+        }
         // Editors may put every paragraph and list in a separate wrapper.
         // Score that single body together, stopping at the article boundary.
         if matches!(e.attr("id"), Some("story-body" | "article-body")) {
@@ -11953,6 +11937,7 @@ fn parse_page(
     let mut restricted = None;
     let mut slides = Vec::new();
     let mut invitation_end = None;
+    let mut selected_column = None;
     let mut editor_wall = None;
     // Maintain list and quote boundaries in traversal order. Walking every
     // ancestor of every new block is quadratic on deeply nested documents.
@@ -12078,7 +12063,8 @@ fn parse_page(
                             && (matches!(tag, "aside" | "footer")
                                 || (tag == "p"
                                     && (named(e, "copyright-pc") || named(e, "ai_tags_tips")))
-                                || (tag == "form" && !inert_page_form(e) && !reading_form(e))
+                                || (tag == "form" && !inert_page_form(e) && !reading::form(e))
+                                || reading::withheld(e)
                                 || id_or_class(e)
                                     .flat_map(str::split_ascii_whitespace)
                                     .any(|v| {
@@ -12385,14 +12371,18 @@ fn parse_page(
                                     })
                                     .nth(1)
                                     .is_some();
+                            if tag == "form" {
+                                selected_column = reading::form_column(e, url);
+                            }
                             let recovered = column
+                                || selected_column == Some(e.id())
                                 || (tag == "div"
                                     && in_story
                                     && named(e, "elementor-widget-theme-post-content"))
                                 || (!segments.is_empty() && streamed_body(e, segments))
                                 || retry
                                     && (layout_body(e)
-                                        || reading_region(e)
+                                        || reading::region(e)
                                             && blocks.last().is_some_and(|b| b.suppressed));
                             let region = recovered
                                 || story_region(e, in_story)
@@ -12422,7 +12412,7 @@ fn parse_page(
                                         && named(e, "wp-block-comments"))
                                     || (tag == "form"
                                         && !(retry && inert_page_form(e))
-                                        && !web_forms_page(e))
+                                        && (selected_column.is_some() || !web_forms_page(e)))
                                     || blocks.last().is_some_and(|b| b.suppressed));
                             let schedule = tag == "div" && described_schedule(doc, e);
                             if schedule {

@@ -951,3 +951,165 @@ fn public_lead(root: ElementRef, url: &str) -> Option<String> {
         }) == Some(true))
     .then_some(text)
 }
+
+// Some layouts wait for CSS with the navigation and report under one mask.
+// Only consider a top-level layout. Never reopen its hidden subtree.
+fn loading_layout(e: ElementRef, heading: ElementRef, url: &str) -> bool {
+    let mut links = HashSet::new();
+    let plain_style = e.attr("style").is_some_and(|style| {
+        super::inline_visibility(style) == (false, true)
+            && style.split(';').all(|part| {
+                let key = part.split(':').next().unwrap_or_default().trim();
+                key.is_empty()
+                    || key.eq_ignore_ascii_case("width")
+                    || key.eq_ignore_ascii_case("visibility")
+            })
+    });
+    e.value().name() == "div"
+        && plain_style
+        && e.value()
+            .attrs()
+            .all(|(k, _)| matches!(k, "id" | "class" | "style"))
+        && !named(e, "hidden")
+        && !named(e, "modal")
+        && !named(e, "user-annotation")
+        && !inactive(e)
+        && !membership(e)
+        && !super::embedded::conflicting_region(e, url)
+        && e.descendent_elements()
+            .take_while(|n| *n != heading)
+            .filter(|n| {
+                n.value().name() == "a"
+                    && !std::iter::once(*n)
+                        .chain(n.ancestors().filter_map(ElementRef::wrap))
+                        .take_while(|a| a.id() != e.id())
+                        .any(|a| {
+                            hidden_control(a)
+                                || named(a, "hidden")
+                                || matches!(a.value().name(), "template" | "details" | "noscript")
+                        })
+            })
+            .filter_map(|n| n.attr("href"))
+            .filter_map(|h| h.split(['?', '#']).next())
+            .filter(|h| h.starts_with('/') && !h.starts_with("//") && links.insert(*h))
+            .nth(2)
+            .is_some()
+}
+
+fn membership(n: ElementRef) -> bool {
+    id_or_class(n).any(|s| {
+        s.split([' ', '-', '_'])
+            .any(|word| word.to_ascii_lowercase().starts_with("member"))
+    })
+}
+
+// The publisher's selected title, headline, and description must identify the
+// same story. Only read contiguous paragraphs under the confirmed opening.
+pub(super) fn loading_lead(doc: &Html, url: &str, title: &str) -> Option<String> {
+    use super::{embedded, owner_layout};
+    let root = doc.root_element();
+    let body = root.child_elements().find(|n| n.value().name() == "body")?;
+    let mut nodes = body
+        .descendent_elements()
+        .filter(|n| matches!(n.value().name(), "h1" | "p"));
+    let heading = nodes.next()?;
+    let lead = nodes.next()?;
+    let wrapper = heading
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .take_while(|n| *n != body)
+        .last()?;
+    if heading.value().name() != "h1"
+        || owner_layout::linked_heading(heading)
+        || lead.value().name() != "p"
+        || !loading_layout(wrapper, heading, url)
+        || !consecutive(wrapper, heading, lead)
+        || nodes.any(|n| n.value().name() == "h1")
+    {
+        return None;
+    }
+    let full = embedded::unique_meta(root, url, "og:title")?.trim();
+    let prefix = title
+        .strip_suffix("...")
+        .or_else(|| title.strip_suffix('…'));
+    if title.is_empty()
+        || normalize(&heading.text().collect::<String>()) != full
+        || title != full
+            && !prefix.is_some_and(|s| s.chars().nth(11).is_some() && full.starts_with(s))
+        || matches!(
+            embedded::matching_report(doc, full, url),
+            embedded::ArticleRecord::Conflict
+        )
+        || embedded::disputed_publication_with(root, url, &["isMembersOnly"])
+        || root.descendent_elements().any(|n| {
+            n.value().name() == "meta"
+                && [n.attr("name"), n.attr("property")]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| {
+                        v.eq_ignore_ascii_case("visibility") || v.eq_ignore_ascii_case("access")
+                    })
+                && n.attr("content").is_some_and(super::denied_access)
+        })
+    {
+        return None;
+    }
+    let reject = |n: ElementRef| {
+        owner_layout::uncertain_source(n, url)
+            || membership(n)
+            || n.attr("data-story-url").is_some_and(|s| s != url)
+            || n.value().name() != "a" && (inactive(n) || contested(n, url))
+    };
+    if [heading, lead].into_iter().any(|n| {
+        n.ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|a| a != wrapper && reject(a))
+    }) || heading.descendent_elements().any(reject)
+    {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for p in std::iter::once(lead).chain(lead.next_siblings().filter_map(ElementRef::wrap)) {
+        if p.value().name() != "p" || p.descendent_elements().any(reject) {
+            break;
+        }
+        let text = normalize(&p.text().collect::<String>());
+        let linked = p
+            .descendent_elements()
+            .filter(|n| n.value().name() == "a")
+            .flat_map(|n| n.text())
+            .map(str::len)
+            .sum::<usize>();
+        if !text.contains(super::SENTENCE_ENDS) || linked > text.len() / 2 || service_prompt(&text)
+        {
+            break;
+        }
+        lines.push(text);
+    }
+    let summary =
+        embedded::unique_meta(root, url, "description")?.trim_end_matches(['.', '…', ' ']);
+    summary.chars().nth(39)?;
+    let copy = lines.join("\n\n");
+    let matches = |s: &str| copy.starts_with(s) || lines.concat().starts_with(s);
+    (matches(summary)
+        && super::open_graph(root, "og:description")
+            .is_none_or(|s| matches(s.trim_end_matches(['.', '…', ' ']))))
+    .then_some(copy)
+}
+
+/// A page control cannot establish that an otherwise empty result is news.
+pub(super) fn service_prompt(text: &str) -> bool {
+    super::interstitial(text)
+        || super::notice_only(text)
+        || [
+            "subscribe ",
+            "sign up ",
+            "please enable javascript",
+            "we use cookies ",
+        ]
+        .iter()
+        .any(|s| {
+            text.get(..s.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(s))
+        })
+}
