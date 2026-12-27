@@ -12,6 +12,124 @@ fn page_loading_style_does_not_hide_the_whole_document() {
             .is_empty()
     );
 }
+
+fn loading_page(title: &str, opening: &str, follow: &str) -> String {
+    format!(
+        "<meta property='og:title' content='{title}'><meta name='description' content='{opening}'>
+         <body><div style='visibility:hidden'>
+         <div><a href='/'>Home</a><a href='/economy'>Economy</a><a href='/reports'>Reports</a></div>
+         <div><h1>{title}</h1><div><p><strong>{opening}</strong></p>{follow}</div></div>
+         </div></body>"
+    )
+}
+
+#[test]
+fn a_mask_over_navigation_and_a_corroborated_story_is_a_loading_layout() {
+    let title = "進口需求與重建計畫";
+    let opening = "研究機構公布的最新統計顯示，隨著住宅修繕工程在北部各地展開，當地五金設備的進口需求已經連續三個月維持穩定。";
+    let follow = "今年上半年進口金額較去年同期成長百分之九，主要來自中小型建築公司的採購。";
+    let page = loading_page(title, opening, &format!("<p>{follow}</p>"));
+    assert_eq!(parse(&page, "zh").text, format!("{opening}\n\n{follow}"));
+    let page = loading_page("Employment figures", INTRO, "");
+    assert_eq!(parse(&page, "en").text, INTRO);
+}
+
+#[test]
+fn a_mask_does_not_unhide_a_story_section_or_a_different_page() {
+    let page = loading_page("Employment figures", INTRO, "");
+    for changed in [
+        page.replace("visibility:hidden", "display:none"),
+        page.replace("<div style", "<div aria-hidden='true' style"),
+        page.replace("<div style", "<div data-private='true' style"),
+        page.replace("<div style", "<div data-access='paid' style"),
+        page.replace("content='Employment", "content='Foreign"),
+        page.replace(&format!("content='{INTRO}'"), "content='Something else'"),
+        page.replace("<a href=", "<span data-href=")
+            .replace("</a>", "</span>"),
+        page.replace("<body>", "<body><h1>Another report</h1>"),
+        page.replace(
+            "<body>",
+            "<body><p>Another story already visible on the page.</p>",
+        ),
+    ] {
+        assert!(!parse(&changed, "en").text.contains(INTRO), "{changed}");
+    }
+    for flag in [
+        "hidden",
+        "style='visibility:hidden'",
+        "aria-hidden='true'",
+        "class='paywall'",
+    ] {
+        let more = format!("<div {flag}><p>The concealed jobs report has been sent to a different audience today.</p></div>");
+        assert_eq!(
+            parse(&loading_page("Employment figures", INTRO, &more), "en").text,
+            INTRO,
+            "{flag}"
+        );
+    }
+}
+
+#[test]
+fn loading_layout_does_not_override_identity_or_explicit_access() {
+    let page = loading_page("Employment figures", INTRO, "");
+    for conflict in [
+        "<title>Football club hires coach</title>",
+        "<meta name='visibility' content='private'>",
+        "<script type='application/ld+json'>{\"@type\":\"NewsArticle\",\"isDeleted\":true}</script>",
+        "<script type='application/ld+json'>{\"requiresLogin\":true}</script>",
+    ] {
+        let changed = page.replace("<body>", &format!("{conflict}<body>"));
+        assert!(parse(&changed, "en").text.is_empty(), "{conflict}");
+    }
+    for changed in [
+        page.replace("Employment figures", ""),
+        page.replace("href='/", "href='#"),
+        page.replace("/reports", "/").replace("/economy", "/"),
+        page.replace("<h1>", "<h1><a href='/other'>")
+            .replace("</h1>", "</a></h1>"),
+        page.replace("<div style", "<div role='dialog' style"),
+        page.replace("<div style", "<div data-visibility='private' style"),
+        page.replace("<h1>", "<article><h1>")
+            .replace("</h1>", "</h1></article><article><h2>Another report</h2>"),
+    ] {
+        assert!(!parse(&changed, "en").text.contains(INTRO), "{changed}");
+    }
+    for flag in [
+        "data-private='true'",
+        "style='content-visibility:hidden'",
+        "data-login-required='true'",
+    ] {
+        let more = format!(
+            "<p {flag}>The second payroll report has not been approved for publication.</p>"
+        );
+        assert_eq!(
+            parse(&loading_page("Employment figures", INTRO, &more), "en").text,
+            INTRO
+        );
+    }
+}
+#[test]
+fn a_loading_page_needs_visible_navigation_and_reported_facts() {
+    let page = loading_page("Employment figures", INTRO, "");
+    for news in [
+        page.replace("<a href", "<a hidden href"),
+        page.replace("<div><a", "<template><a").replace("</a></div>", "</a></template>"),
+        page.replace("<div><a", "<div class='hidden'><a"),
+        page.replace("/economy", "/#one").replace("/reports", "/#two"),
+        page.replace("<body>", "<meta name='visibility' content='private'><meta name='visibility' content='private'><body>"),
+    ] {
+        assert!(parse(&news, "en").text.is_empty(), "{news}");
+    }
+    for notice in [
+        "Sign up for our daily newsletter and get financial news delivered to your inbox every morning.",
+        "Subscribe today and enjoy unlimited access to our award-winning journalism for one dollar a month.",
+        "Please enable JavaScript to continue reading the news in your browser.",
+        "We use cookies to improve your experience and to provide you with personalized content.",
+    ] {
+        assert!(parse(&loading_page("Employment figures", notice, ""), "en").text.is_empty(), "{notice}");
+    }
+}
+
 #[test]
 fn keep_public_intro_instead_of_hidden_continuation_or_copy_dialog() {
     let page=format!("<main><div class='story-contents'><p id='first-element'>{INTRO}</p><div class='paywall' style='display:block;visibility:hidden'><p>The hidden unemployment rate is now over 5 percent.</p></div></div><div class='copy-blocker'><div class='copy-blocker__modal'><p>Please share this link rather than copying the story from our website. For information and access, contact our newsroom during business hours.</p></div></div></main>");

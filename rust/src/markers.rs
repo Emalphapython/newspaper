@@ -48,6 +48,7 @@ macro_rules! layout_markers {
 }
 
 layout_markers! {
+    visibility: "visibility" | "VISIBILITY" | "Visibility",
     v_slot_article_text: "v-slot:article-text",
     ng_state: "ng-state",
     article_teaser: "article-teaser",
