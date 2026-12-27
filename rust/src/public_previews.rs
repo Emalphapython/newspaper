@@ -175,14 +175,20 @@ pub(super) fn ad_column(doc: &Html, url: &str, article: &super::Article) -> Opti
 // A public subheading may be separated from the first paragraph by several
 // columns. Require both the page identity and a selected, visible preview.
 // Never follow the teaser into the restricted sibling.
-pub(super) fn named_deck(doc: &Html, url: &str, article: &super::Article) -> Option<String> {
-    use super::{embedded, has_itemprop, next_element};
+pub(super) fn named_deck(
+    doc: &Html,
+    url: &str,
+    article: &super::Article,
+) -> Option<(String, String)> {
+    use super::{embedded, has_itemprop, next_element, owner_layout};
     let root = doc.root_element();
     let canonical = embedded::unique_meta(root, url, "og:url")?;
+    let social = embedded::unique_meta(root, url, "og:title")?;
+    let headline = normalize(social);
     if url.is_empty()
+        || headline.is_empty()
         || canonical.trim_end_matches('/') != url.trim_end_matches('/')
         || embedded::conflicting_url(root, canonical)
-        || embedded::unique_meta(root, url, "og:title")? != article.title
     {
         return None;
     }
@@ -193,7 +199,8 @@ pub(super) fn named_deck(doc: &Html, url: &str, article: &super::Article) -> Opt
     let sub = next_element(title)?;
     if headings.next().is_some()
         || !has_itemprop(title, "name")
-        || normalize(&title.text().collect::<String>()) != article.title
+        || owner_layout::linked_heading(title)
+        || normalize(&title.text().collect::<String>()) != headline
         || sub.value().name() != "h2"
         || !has_itemprop(sub, "name")
         || sub.child_elements().next().is_some()
@@ -221,30 +228,49 @@ pub(super) fn named_deck(doc: &Html, url: &str, article: &super::Article) -> Opt
     opening.chars().nth(39)?;
     let deck = normalize(&sub.text().collect::<String>());
     if sub.attr("role") == Some("complementary") && article.text == format!("{deck}\n\n{opening}") {
-        return Some(opening);
+        return (normalize(&article.title) == headline).then(|| (article.title.clone(), opening));
     }
     for e in [title, sub, anchor] {
         if e.ancestors()
             .filter_map(ElementRef::wrap)
             .chain([e])
-            .any(|n| contested(n, url))
+            .any(|n| {
+                contested(n, url)
+                    || n.value().name() != "body" && owner_layout::uncertain_source(n, url)
+                    || ["data-story-url", "data-article-url"]
+                        .into_iter()
+                        .any(|key| n.attr(key).is_some_and(|v| v != url))
+            })
         {
             return None;
         }
     }
+    // Resolve a spacing-induced search title only here, after both the
+    // visible heading and the selected opening confirm this exact story.
+    let selected = if normalize(&article.title) == headline {
+        article.title.clone()
+    } else if social != headline
+        && embedded::unique_meta(root, url, "og:type")? == "article"
+        && embedded::unique_meta(root, url, "og:description")? == opening
+        && article.text.split("\n\n").take(2).any(|p| p == opening)
+    {
+        headline
+    } else {
+        return None;
+    };
     if article.text == deck
         && anchor.child_elements().next().is_none()
         && distinct_detail(&opening, &deck)
         && !opening.contains(&deck)
     {
-        return Some(format!("{deck}\n\n{opening}"));
+        return Some((selected, format!("{deck}\n\n{opening}")));
     }
     (deck.chars().count() <= 500
         && article.text.split("\n\n").any(|p| p == opening)
         && distinct_detail(&deck, &article.text)
         && !deck.contains(&opening)
-        && deck != article.title)
-        .then(|| format!("{deck}\n\n{}", article.text))
+        && deck != selected)
+        .then(|| (selected, format!("{deck}\n\n{}", article.text)))
 }
 
 // Match two consecutive selected paragraphs before inserting an opening
