@@ -276,6 +276,12 @@ cargo test --locked --test inline_ad_layout --test dispatch \
   --test application_state --test standalone_widgets
 ```
 
+R29T groups paragraphs and headings that belong to one feature, even
+when each is in its own panel. A linked card collection stays separate.
+When the main pane shows only a loading indicator and its translated
+label, keep the body empty so the caller can retry. Check both cases with
+`cargo test --locked --test staged_story --test standalone_widgets`.
+
 ## Offline verification
 
 From the repository root with the extension and Python dependencies installed:
