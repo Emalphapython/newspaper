@@ -57,3 +57,91 @@ fn ignore_empty_story_blocks() {
         parse_with_url(PAGE, URL, "en").text
     );
 }
+
+const INTRO: &str = "The national accounts show a rise in household incomes this quarter.";
+const FACT: &str = "Real wages rose 3.4% in the year to September.";
+
+fn public_story() -> String {
+    format!(
+        r#"<title>Annual income report</title>
+    <link rel="canonical" href="{URL}/"><meta property="og:url" content="{URL}/">
+    <meta property="og:type" content="article">
+    <script type="application/ld+json">{{"@type":"NewsArticle","headline":"Annual income report","isAccessibleForFree":"true","mainEntityOfPage":{{"@id":"{URL}/"}}}}</script>
+    <script type="application/ld+json">[{{"@type":"VideoObject","isAccessibleForFree":"true"}}]</script>
+    <article><h1>Annual income report</h1>
+    <figure><figcaption>Daily headlines from the capital and the regions.</figcaption></figure>
+    <p>{INTRO}</p><div class="paywall-banner">Subscribe for updates</div></article>
+    <script id="fusion-metadata" type="application/javascript">window.Fusion=window.Fusion||{{}};Fusion.globalContent={{
+       "type":"story","_id":"ABCDE12345","isPublished":true,"contentCode":"free",
+       "headline":"Annual income report","canonicalUrl":"/news/ABCDE12345/","websiteUrl":"/news/ABCDE12345/",
+       "elements":[{{"type":"text","content":"{INTRO}"}},
+       {{"type":"raw_html","content":"Join our mailing list"}},
+       {{"type":"header","content":"<b>After inflation</b>"}},
+       {{"type":"text","content":"Real wages rose <a href='/data'>3.4%</a> in the year to September."}}]
+    }};Fusion.cache={{}};</script>"#
+    )
+}
+
+#[test]
+fn public_story_continues_beyond_caption_and_intro() {
+    let page = public_story();
+    let a = parse_with_url(&page, URL, "en");
+    assert_eq!(a.text, format!("{INTRO}\n\nAfter inflation\n\n{FACT}"));
+    assert_eq!(a.title, "Annual income report");
+}
+
+#[test]
+fn a_linked_opening_must_also_appear_in_the_visible_story() {
+    let opening =
+        "The quarterly review covers the largest manufacturers and companies across the region.";
+    let linked = format!(r#"<p><a href="/review">{opening}</a></p>"#);
+    let page = public_story()
+        .replace("<p>", &format!("{linked}<p>"))
+        .replace(
+            r#""elements":["#,
+            &format!(r#""elements":[{{"type":"text","content":"{opening}"}}, "#),
+        );
+    assert_eq!(
+        parse_with_url(&page, URL, "en").text,
+        format!("{opening}\n\n{INTRO}\n\nAfter inflation\n\n{FACT}")
+    );
+    for absent in [
+        page.replace(&linked, ""),
+        page.replace(&linked, &format!("<aside>{linked}</aside>")),
+        page.replace(&linked, &format!("<div hidden>{linked}</div>")),
+    ] {
+        assert!(!parse_with_url(&absent, URL, "en").text.contains(FACT));
+    }
+}
+
+#[test]
+fn keep_the_preview_on_conflicting_or_restricted_state() {
+    let page = public_story();
+    for invalid in [
+        page.replace(r#""free""#, r#""premium""#),
+        page.replace(r#""isPublished":true"#, r#""isPublished":false"#),
+        page.replace(r#""true""#, r#""False""#),
+        page.replace(
+            r#""type":"header""#,
+            r#""type":"header","access":"private""#,
+        ),
+        page.replace(
+            "Annual income report\",\"canonicalUrl",
+            "Other report\",\"canonicalUrl",
+        ),
+        page.replace("/news/ABCDE12345/\",\"websiteUrl", "/other/\",\"websiteUrl"),
+        page.replace(
+            "<p>",
+            "<p>Local figures were revised after a separate audit.</p><p>",
+        ),
+        page.replace("3.4%</a>", "3.4%</a><span hidden>Private</span>"),
+        page.replace("<article>", "<article class='paywall'>"),
+        page.replace(
+            r#""content":"The national accounts show a rise"#,
+            r#""content":"The national accounts show no rise"#,
+        ),
+    ] {
+        let text = parse_with_url(&invalid, URL, "en").text;
+        assert!(text.contains(INTRO) && !text.contains("3.4%"), "{text}");
+    }
+}

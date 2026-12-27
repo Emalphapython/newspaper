@@ -7,6 +7,7 @@ fn isolated_widgets_do_not_count_as_reporting() {
     for widget in [
         "Listen to the latest songs , only on JioSaavn.com",
         "Listen to the latest songs, only on Music.example",
+        "Note: You will be signed up automatically after adding email",
         "{{weatherDataItem.maxTemperature | decimalNumber:null:'floor'}}°C",
         "{{forecast.low}} °F",
         "התנתקות<br>האם אתה רוצה להתנתק?",
@@ -26,6 +27,7 @@ fn inline_references_and_actual_temperatures_are_reporting() {
         "The alert used {{forecast.low}} °F instead of the actual temperature.",
         "Listen to the latest songs, only on Music.example was the slogan the regulator banned.",
         "The login screen asked האם אתה רוצה להתנתק? before closing the session.",
+        "Note: You will be signed up automatically after adding email was the warning on the disputed consent form.",
     ] {
         let story = format!("<article><p>{text}</p><p>{REPORT}</p></article>");
         assert!(parse(&story, "").text.contains(text), "{text}");
@@ -46,5 +48,24 @@ fn javascript_headline_tables_are_not_article_data() {
         page.replace("data-nid='24'", "data-value='24'"),
     ] {
         assert!(parse(&data, "en").text.contains("City opens new library"));
+    }
+}
+
+#[test]
+fn hidden_gallery_titles_do_not_displace_the_report() {
+    let unrelated = "Experts have presented their latest monthly review of households and businesses in the region.";
+    let slides = format!("<div class='swiper-slide'><figure><img src='/photo'></figure><div class='content d-none'><p class='swipe-title'>{unrelated}</p></div></div>").repeat(6);
+    let page = format!(
+        "<main><div><p>{REPORT}</p></div><div class='swiper-wrapper'>{slides}</div></main>"
+    );
+    assert_eq!(parse(&page, "en").text, REPORT);
+    for other in [
+        page.replace("d-none", "d-none d-md-block"),
+        page.replace("swiper-slide", "news"),
+        page.replace("swipe-title", "article-text"),
+        page.replace("swipe-title", "subtitle"),
+        page.replace("figure", "div"),
+    ] {
+        assert!(parse(&other, "en").text.contains(unrelated), "{other}");
     }
 }

@@ -885,7 +885,7 @@ fn article_declaration(
         else {
             continue;
         };
-        if matched || text.len() > 256 * 1024 {
+        if text.len() > 256 * 1024 || !embedded::active_script(script) || hidden_control(script) {
             return Some(false);
         }
         let Ok(data) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -896,10 +896,17 @@ fn article_declaration(
             .or_else(|| data["@graph"].as_array())
             .map(Vec::as_slice)
             .unwrap_or_else(|| std::slice::from_ref(&data));
+        let mut declared = false;
         for item in items
             .iter()
             .filter(|item| item.get("isAccessibleForFree").is_some())
         {
+            declared = true;
+            // The hero video can have its own public access declaration.
+            // It says nothing about access to the accompanying article.
+            if item["@type"] == "VideoObject" && !embedded::restricted_part(item) {
+                continue;
+            }
             if matched
                 || !matches!(item["@type"].as_str(), Some("Article" | "NewsArticle"))
                 || !accepts(item)
@@ -908,7 +915,7 @@ fn article_declaration(
             }
             matched = true;
         }
-        if !matched {
+        if !declared {
             return Some(false);
         }
     }
@@ -1201,6 +1208,34 @@ fn widget_catalog(e: ElementRef) -> bool {
             .any(|v| v.attr("id") == Some("article-body"))
 }
 
+// Hidden slide captions are often a long list of unrelated headlines.
+// A responsive override such as d-md-block can make the same text visible.
+fn hidden_slide_heading(e: ElementRef, value: &str) -> bool {
+    if !value.contains("title")
+        || e.value().name() != "p"
+        || !value
+            .split_ascii_whitespace()
+            .any(|c| c.rsplit(['-', '_']).next() == Some("title"))
+    {
+        return false;
+    }
+    let Some(panel) = e.parent().and_then(ElementRef::wrap) else {
+        return false;
+    };
+    named(panel, "d-none")
+        && !panel
+            .value()
+            .classes()
+            .any(|c| c.starts_with("d-") && c != "d-none")
+        && panel
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|slide| {
+                named(slide, "swiper-slide")
+                    && slide.child_elements().any(|c| c.value().name() == "figure")
+            })
+}
+
 // A compact, timestamped strip of links can outrank the page's actual story.
 // Do not suppress stock symbols, prose or article containers on name alone.
 fn headline_ticker(e: ElementRef, value: &str) -> bool {
@@ -1367,7 +1402,7 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
     {
         return true;
     }
-    if headline_ticker(e, value) {
+    if headline_ticker(e, value) || hidden_slide_heading(e, value) {
         return true;
     }
     if value.ends_with("-ad-top-bot")
@@ -1385,6 +1420,9 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             .any(|child| child.attr("id") == Some("contentarticle"))
     {
         return false;
+    }
+    if value.contains("disclaimer") && disclaimer::competing_panel(e) {
+        return true;
     }
     if value.contains("disclaimer")
         && named(e, "disclaimer")
@@ -3086,7 +3124,9 @@ fn hidden_except_svg(
                                 && owner_layout::copyright_notice(e))
                             || class.starts_with("styles_logoFooterText__")
                             || (class == "m-login"
-                                && e.child_elements().any(|child| named(child, "m-login__merit-wrap")))
+                                && (e.child_elements().any(|child| named(child, "m-login__merit-wrap"))
+                                    || e.child_elements().any(|child| named(child, "m-login__precautions"))
+                                        && e.child_elements().any(|child| named(child, "m-login__message"))))
                             // A top-news section may be the page layout. Only the
                             // list of other posts is evidence of recommendations.
                             || (class == "post_list"
@@ -8993,12 +9033,12 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     if markers.figcaption && placeholder_credit(&doc, &article.text) {
         article.text.clear();
     }
-    if article.text.is_empty()
-        && markers.fusion_global_content
+    if markers.fusion_global_content
+        && (article.text.is_empty() || markers.is_accessible_for_free)
         && !*recovery_blocked
-        && !*embedded_blocked
+        && !access_denied(html)
     {
-        if let Some(body) = fusion_story::recover(&doc, url) {
+        if let Some(body) = fusion_story::recover(&doc, url, &article, !*embedded_blocked) {
             article.text = body;
         }
     }
@@ -10503,7 +10543,9 @@ fn standalone_widget(text: &str) -> bool {
         }
         _ => matches!(
             text,
-            "התנתקות\n\nהאם אתה רוצה להתנתק?" | "האם אתה רוצה להתנתק?"
+            "התנתקות\n\nהאם אתה רוצה להתנתק?"
+                | "האם אתה רוצה להתנתק?"
+                | "Note: You will be signed up automatically after adding email"
         ),
     }
 }
@@ -10957,6 +10999,27 @@ fn grouped_article_body(e: ElementRef) -> bool {
         return true;
     }
     if e.value().name() == "div" {
+        // Editors may put every paragraph and list in a separate wrapper.
+        // Score that single body together, stopping at the article boundary.
+        if matches!(e.attr("id"), Some("story-body" | "article-body")) {
+            let mut paragraphs = 0;
+            let mut list = false;
+            let single_body = e.child_elements().all(|wrapper| {
+                let mut children = wrapper.child_elements();
+                if wrapper.value().name() != "div" {
+                    return false;
+                }
+                match children.next().map(|n| n.value().name()) {
+                    Some("p") => paragraphs += 1,
+                    Some("ol" | "ul") => list = true,
+                    _ => return false,
+                }
+                children.next().is_none()
+            });
+            if single_body && list && paragraphs >= 2 {
+                return true;
+            }
+        }
         let mut children = e.child_elements();
         if children
             .next()
@@ -11097,6 +11160,9 @@ fn prose_body(
     parent: &Block,
     segments: &HashSet<&str>,
 ) -> Option<NodeId> {
+    if let Some(key) = report_outline::section_key(doc, e) {
+        return Some(key);
+    }
     // The fields before and after a read-more control share a single report.
     if e.attr("id") == Some("readmore-root")
         && e.child_elements().map(|n| n.attr("id")).eq([
