@@ -41,6 +41,23 @@ Exit 0 passes, 1 holds promotion and 2 indicates invalid evidence. A shadow
 build can collect evidence while promotion is on hold. Keep title, date,
 latency and resource checks separate from the editorial result.
 
+A pass here measures retention relative to Python. A shared omission can
+still leave readers without the central fact. Before a primary switch,
+also run the [independent source review](STORY_REVIEW.md) on a frozen sample
+of original HTML from the same shadow build. Never substitute later copies.
+The source analyst records essential facts before two reviewers see the
+anonymized outputs. The combined report checks the caller pin, exact paired
+attempts, harmful additions, missed facts and wrong stories. A legitimate
+shorter account can pass. A wrong story, critical omission or unresolved
+review keeps the decision on hold. Keep shared misses and Rust-only wins in
+the source totals, separate from the paired minimum.
+
+The 99.5% identity target is a measured rate in the reviewed sample. Give
+the underlying counts and sample limitations. In particular, twenty perfect
+reviews in a language cannot establish 99.5% accuracy on future traffic.
+A pass on the editorial checks still requires separate operational and
+performance evidence before any switch.
+
 ## Native use
 
 Add the crate by path from the consuming Rust project with
