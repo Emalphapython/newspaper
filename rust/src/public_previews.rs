@@ -604,3 +604,211 @@ pub(super) fn restore_sections(doc: &Html, selected: &str) -> Option<String> {
             .join("\n\n"),
     )
 }
+
+// A subscription prompt can follow a visible opening inside a branded page.
+// Stay in the opening's single column. Never reparse the whole paid layout.
+pub(super) fn branded_lead(doc: &Html, url: &str) -> Option<String> {
+    use super::embedded;
+    let root = doc.root_element();
+    let mut headings = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1");
+    let heading = headings.next()?;
+    let title = embedded::unique_meta(root, url, "og:title")?;
+    let mut bodies = root.descendent_elements().filter(|n| {
+        n.value()
+            .classes()
+            .any(|c| c.ends_with("body--access-wall"))
+    });
+    let body = bodies.next()?;
+    let mut column = body.child_elements().next()?;
+    let wall = super::next_element(column)?;
+    let blocked = |e| {
+        super::unrelated_detail(e)
+            || embedded::conflicting_region(e, url)
+            || hidden(e, true, &HashSet::new(), false, true)
+    };
+    if headings.next().is_some()
+        || bodies.next().is_some()
+        || embedded::unique_meta(root, url, "og:type")? != "article"
+        || title.trim().is_empty()
+        || super::visible_heading(heading, &HashSet::new()) != title
+        || !body.ancestors().filter_map(ElementRef::wrap).any(|a| {
+            a.value()
+                .classes()
+                .any(|name| super::BRANDING.is_match(name))
+                && heading.ancestors().any(|h| h.id() == a.id())
+        })
+        || !body
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|n| n.value().name() == "main")
+        || !wall
+            .descendent_elements()
+            .any(|n| n.value().classes().any(|c| c.ends_with("--paywall")))
+        || [body, heading].into_iter().any(|e| {
+            e.ancestors()
+                .filter_map(ElementRef::wrap)
+                .chain([e])
+                .any(blocked)
+        })
+        || embedded::disputed_publication(root, url)
+    {
+        return None;
+    }
+    loop {
+        if column.value().name() != "div" || contested(column, url) {
+            return None;
+        }
+        let mut children = column.child_elements();
+        let child = children.next()?;
+        if children.next().is_some() {
+            break;
+        }
+        column = child;
+    }
+    let paragraphs: Vec<_> = column
+        .child_elements()
+        .filter(|n| n.value().name() == "p" && !n.descendent_elements().any(|e| contested(e, url)))
+        .map(|n| normalize(&n.text().collect::<String>()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    paragraphs
+        .iter()
+        .filter(|p| p.chars().nth(79).is_some())
+        .nth(1)
+        .map(|_| paragraphs.join("\n\n"))
+}
+
+// A timestamped wire brief can be one bare line. A shortened headline
+// identifies the dispatch, while the description confirms the complete line.
+// Feed links may quote the same line or another, longer story.
+pub(super) fn dispatch(doc: &Html, url: &str, title: &str) -> Option<String> {
+    use super::embedded;
+    let root = doc.root_element();
+    let prefix = title.trim_end_matches(['.', '…']).trim_end();
+    let description = embedded::unique_meta(root, url, "description")?.trim();
+    if prefix.chars().nth(7).is_none()
+        || description.strip_prefix(prefix)?.chars().nth(7).is_none()
+        || !description.ends_with(super::SENTENCE_ENDS)
+        || description.ends_with("...")
+        || embedded::conflicting_url(root, url)
+    {
+        return None;
+    }
+    let mut found = None;
+    let mut titles = 0;
+    let mut published = None;
+    for node in root.descendent_elements() {
+        match node.value().name() {
+            "script" if embedded::structured_script(node) => return None,
+            "title" => {
+                if !node.text().next()?.trim().starts_with(title) || hidden_control(node) {
+                    return None;
+                }
+                titles += 1;
+            }
+            "h1" if node.text().collect::<String>().trim() != title => return None,
+            "meta" => {
+                for key in [node.attr("name"), node.attr("property")]
+                    .into_iter()
+                    .flatten()
+                {
+                    let expected = match key.to_ascii_lowercase().as_str() {
+                        "description" if hidden_control(node) => return None,
+                        "visibility" | "access" if super::denied_access(node.attr("content")?) => {
+                            return None
+                        }
+                        "article:published_time" => {
+                            published = Some(super::date::resolve(
+                                "",
+                                &[node.attr("content")?.to_owned()],
+                            )?);
+                            continue;
+                        }
+                        "og:description" | "twitter:description" => description,
+                        "og:title" | "twitter:title" => title,
+                        "og:type" => "article",
+                        "og:url" | "twitter:url" => url,
+                        _ => continue,
+                    };
+                    if node.attr("content").map(str::trim) != Some(expected) {
+                        return None;
+                    }
+                }
+            }
+            "div"
+                if node.child_elements().next().is_none()
+                    && node.text().map(str::trim).eq([description]) =>
+            {
+                if std::iter::once(node)
+                    .chain(node.ancestors().filter_map(ElementRef::wrap))
+                    .any(|n| contested(n, url) || inactive(n))
+                {
+                    continue;
+                }
+                if found.replace(node).is_some() {
+                    return None;
+                }
+            }
+            _ => (),
+        }
+    }
+    if titles != 1 {
+        return None;
+    }
+    let line = found?;
+    // The date belongs to this line only within the same group. A link,
+    // new heading or related story starts another group.
+    let local = |e: ElementRef| {
+        matches!(e.value().name(), "div" | "span" | "time")
+            && !inactive(e)
+            && !super::unrelated_detail(e)
+            && !embedded::conflicting_region(e, url)
+            && e.attr("data-article-id").is_none()
+    };
+    let mut dates = line
+        .next_siblings()
+        .take(16)
+        .filter_map(ElementRef::wrap)
+        .take_while(|e| matches!(e.value().name(), "div" | "span" | "time") && !inactive(*e))
+        .filter(|e| local(*e))
+        .flat_map(|e| std::iter::once(e).chain(e.child_elements().take(8)))
+        .filter_map(|e| {
+            if !local(e)
+                || e.child_elements().next().is_some()
+                || e.text().nth(1).is_some()
+                || !(e.value().name() == "time" || named(e, "date"))
+            {
+                return None;
+            }
+            let stamp = e.text().next()?.trim();
+            if !stamp.contains(':') || stamp.len() > 32 {
+                return None;
+            }
+            super::date::resolve("", &[stamp.to_owned()])
+        });
+    let date = dates.next()?;
+    (dates.next().is_none() && published.is_none_or(|s| s == date)).then(|| description.to_owned())
+}
+
+fn inactive(n: ElementRef) -> bool {
+    id_or_class(n).any(|v| {
+        v.split([' ', '-', '_'])
+            .any(|word| matches!(word, "card" | "feed" | "menu" | "share" | "subscribe"))
+    }) || n.value().attrs().any(|(key, value)| match key {
+        "href" | "onclick" | "data-href" | "data-link" | "data-target-url" => true,
+        "contenteditable" => value != "false",
+        "role" => value.split_ascii_whitespace().any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "link" | "button" | "navigation" | "feed"
+            )
+        }),
+        "data-deleted" => !matches!(value, "false" | "0"),
+        "data-visibility" => {
+            super::denied_access(value) || value.trim().eq_ignore_ascii_case("hidden")
+        }
+        _ => false,
+    })
+}

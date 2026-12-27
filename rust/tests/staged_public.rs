@@ -61,3 +61,27 @@ fn ambiguous_or_restricted_staging_remains_hidden() {
         assert!(parse_with_url(&s, URL, "en").text.is_empty())
     }
 }
+
+#[test]
+fn approved_story_keeps_plain_emphasis_but_rejects_hidden_or_nested_content() {
+    let heading = "지역별 물가 변동";
+    let html = page().replace(
+        "<figure>Credit</figure>",
+        &format!("<p><strong>{heading}</strong></p>"),
+    );
+    let article = parse_with_url(&html, URL, "ko");
+    assert_eq!(
+        article.text,
+        format!("{START}\n\n{heading}\n\n{END}\n\n{END} Further results are expected on Tuesday.")
+    );
+    for invalid in [
+        html.replace("<strong>", "<strong hidden>"),
+        html.replace("<strong>", "<strong data-access='paid'>"),
+        html.replace("<strong>", "<strong class='restricted'>"),
+        html.replace(heading, "<span>Private</span>"),
+        html.replace("strong>", "a>"),
+        html.replace("if(\"S\"", "if(\"F\""),
+    ] {
+        assert!(parse_with_url(&invalid, URL, "ko").text.is_empty());
+    }
+}

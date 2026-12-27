@@ -92,7 +92,11 @@ pub(super) fn recover(doc: &Html, html: &str, url: &str) -> Option<(String, Stri
         match child.value().name() {
             "figure" => continue,
             "p" if child.value().attrs().next().is_none()
-                && child.child_elements().next().is_none() =>
+                && child.child_elements().all(|e| {
+                    e.value().name() == "strong"
+                        && e.value().attrs().next().is_none()
+                        && e.child_elements().next().is_none()
+                }) =>
             {
                 let p = normalize(&child.text().collect::<String>());
                 if !p.is_empty() {

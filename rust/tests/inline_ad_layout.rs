@@ -58,3 +58,63 @@ fn a_center_column_between_ad_slots_keeps_its_reporting() {
         assert!(!parse(&bad, "ja").text.contains(DETAIL));
     }
 }
+
+// A platform's layout label can describe all of its article components.
+// Verify the headline and lead before letting it contribute any prose.
+#[test]
+fn layout_names_do_not_overrule_the_publishers_declared_story() {
+    let title = "地元の教育委員会が新しい通学路を発表";
+    let intro = format!("<meta property='og:type' content='article'><meta property='og:title' content='{title}'><meta property='og:description' content='{LEAD}'>");
+    let paragraphs = format!("<p>{LEAD}</p><p>{DETAIL}</p><div class='ad-slot'><p>{AD}</p></div>");
+    for layout in [
+        format!("<div class='social-bottom'><div id='news-social-rail'><article><h1>{title}</h1><div itemprop='articleBody'>{paragraphs}</div></article></div></div>"),
+        format!("<h1>{title}</h1><div class='ad-body-wrap ad-social'><main class='ad-main'><div class='ad-article-content'>{paragraphs}</div></main></div>"),
+    ] {
+        let page = format!("{intro}{layout}");
+        let body = parse(&page,"ja").text;
+        assert_eq!(body,format!("{LEAD}\n\n{DETAIL}"));
+        for invalid in [
+            page.replace("<p>", "<p hidden>"),
+            page.replace("content='article'", "content='website'"),
+            format!("<meta property='og:title' content='Other report'>{page}"),
+            page.replace("<h1>", "<h1 hidden>"),
+            page.replace("<h1>", "<h1 data-status='draft'>"),
+            page.replace(&format!("<h1>{title}</h1>"),&format!("<h1><span hidden>{title}</span></h1>")),
+            page.replace(&format!("<p>{DETAIL}</p>"), &format!("<p data-private='true'>{DETAIL}</p>")),
+            page.replace(&format!("<p>{DETAIL}</p>"), &format!("<p><span data-status='draft'>{DETAIL}</span></p>")),
+            format!("<meta name='access' content='paid'>{page}"),
+            page.replace("itemprop='articleBody'", "itemprop='articleBody' data-access='private'").replace("class='ad-article-content'", "class='ad-article-content' data-access='private'"),
+            format!("<meta itemprop='isAccessibleForFree' content='false'>{page}"),
+            format!(r#"<script type="application/json">{{"requiresSubscription":true}}</script>{page}"#),
+            page.replacen(LEAD,DETAIL,1),
+            page.replace(&format!("<h1>{title}"),"<h1>別の記事"),
+            format!("{intro}<aside>{layout}</aside>"),
+            format!("{intro}<div data-access='paid'>{layout}</div>"),
+            format!("{intro}<div class='related'>{layout}</div>"),
+            format!("{intro}<div hidden>{layout}</div>"),
+            format!("{intro}<div data-ad-slot='advertising'>{layout}</div>"),
+            format!(r#"<script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>{page}"#),
+        ] {
+            assert!(!parse(&invalid,"ja").text.contains(DETAIL),"{invalid}");
+        }
+    }
+}
+
+#[test]
+fn an_identical_lead_in_a_second_card_never_replaces_the_selected_article() {
+    let original = format!("<meta property='og:type' content='article'><meta property='og:title' content='School plan'><meta property='og:description' content='{LEAD}'><article><h1>School plan</h1><div itemprop='articleBody'><p>{LEAD}</p><p>{DETAIL}</p></div></article>");
+    let card = format!("<div class='social-rail'><article><div itemprop='articleBody'><h2>Related</h2><p>{LEAD}</p><p>{}</p><p>{}</p></div></article></div>",AD.repeat(6), AD.repeat(3));
+    let text = parse(&format!("{original}{card}"), "ja").text;
+    assert!(text.contains(DETAIL) && !text.contains(AD), "{text}");
+}
+
+#[test]
+fn a_line_break_in_the_lead_does_not_change_the_story() {
+    let page = format!("<meta property='og:type' content='article'><meta property='og:title' content='改建校舍'><meta property='og:description' content='{LEAD}{DETAIL}'><h1>改建校舍</h1><div class='ad-body-wrap'><div class='ad-article-content'><p>{LEAD}<br>{DETAIL}</p><p>工程將於今年九月開工，學校已經確認新的開學日期。</p></div><section class='premium-content'><p>{}</p></section></div>",AD.repeat(6));
+    let story = parse(&page, "zh").text;
+    assert!(
+        story.contains(LEAD) && story.contains(DETAIL) && story.contains("今年九月"),
+        "{story}"
+    );
+    assert!(!story.contains(AD));
+}
