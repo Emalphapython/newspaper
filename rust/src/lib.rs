@@ -4222,14 +4222,11 @@ fn release_subtitle(e: ElementRef) -> Option<String> {
     };
     let head = date.prev_siblings().find_map(ElementRef::wrap)?;
     let sub = head.child_elements().last()?;
-    let empty = HashSet::new();
     if head.value().name() != "h1"
         || !named(sub, "sub-title")
         || sub.value().name() != "span"
         || sub.child_elements().next().is_some()
-        || [head, sub]
-            .into_iter()
-            .any(|v| hidden(v, true, &empty, false, false) || hidden_control(v) || access_marker(v))
+        || [head, sub].into_iter().any(|e| !public_element(e))
     {
         return None;
     }
@@ -4831,10 +4828,7 @@ fn catalog_details(p: ElementRef) -> Option<String> {
     {
         return None;
     }
-    let empty = HashSet::new();
-    let public =
-        |e| !hidden_control(e) && !hidden(e, true, &empty, false, false) && !access_marker(e);
-    if !public(card) {
+    if !public_element(card) {
         return None;
     }
     let mut fields = Vec::new();
@@ -4845,13 +4839,13 @@ fn catalog_details(p: ElementRef) -> Option<String> {
         let mut icons = label.child_elements();
         let icon = icons.next()?;
         if !named(row, "justify-between")
-            || !public(row)
+            || !public_element(row)
             || cells.next().is_some()
             || icons.next().is_some()
             || icon.value().name() != "svg"
             || ![label, value]
                 .into_iter()
-                .all(|e| e.value().name() == "span" && public(e))
+                .all(|e| e.value().name() == "span" && public_element(e))
         {
             return None;
         }
@@ -4882,9 +4876,7 @@ fn catalog_details(p: ElementRef) -> Option<String> {
 fn editorial_insets(doc: &Html, text: &mut String) {
     let empty = HashSet::new();
     let node_text = |e: ElementRef| visible_heading(e, &empty);
-    let unsafe_node = |e: ElementRef| {
-        hidden_control(e) || access_marker(e) || hidden(e, true, &empty, false, false)
-    };
+    let unsafe_node = |e| !public_element(e);
     let anchor = |e: ElementRef| {
         let p = if e.value().name() == "p" {
             e
@@ -5296,9 +5288,7 @@ fn price_rows(heading: ElementRef) -> Option<String> {
         {
             return None;
         }
-        if [item, k, v]
-            .into_iter()
-            .any(|e| hidden(e, true, &empty, false, false) || hidden_control(e) || access_marker(e))
+        if [item, k, v].into_iter().any(|e| !public_element(e))
             || [k, v]
                 .into_iter()
                 .any(|e| e.child_elements().next().is_some())
@@ -5327,14 +5317,12 @@ fn quote_tiles(heading: ElementRef) -> Option<String> {
         return None;
     }
     let empty = HashSet::new();
-    let public =
-        |e| !hidden(e, true, &empty, false, false) && !hidden_control(e) && !access_marker(e);
-    if !public(update)
+    if !public_element(update)
         || update
             .descendants()
             .skip(1)
             .filter_map(ElementRef::wrap)
-            .any(|e| !matches!(e.value().name(), "span" | "br") || !public(e))
+            .any(|e| !matches!(e.value().name(), "span" | "br") || !public_element(e))
     {
         return None;
     }
@@ -5355,7 +5343,7 @@ fn quote_tiles(heading: ElementRef) -> Option<String> {
             || !named(value, "value")
             || [tile, left, right, name, detail, key, value]
                 .into_iter()
-                .any(|e| !public(e))
+                .any(|e| !public_element(e))
             || [name, key, value]
                 .into_iter()
                 .any(|e| e.child_elements().next().is_some())
@@ -5388,10 +5376,7 @@ fn numbered_plot(panel: ElementRef) -> Option<String> {
         return None;
     }
     let empty = HashSet::new();
-    if [panel, title, data]
-        .into_iter()
-        .any(|e| hidden(e, true, &empty, false, false) || hidden_control(e) || access_marker(e))
-    {
+    if [panel, title, data].into_iter().any(|e| !public_element(e)) {
         return None;
     }
     let mut lines = vec![visible_heading(title, &empty)];
@@ -5399,10 +5384,7 @@ fn numbered_plot(panel: ElementRef) -> Option<String> {
         if row.value().name() != "div"
             || !row.attr("style")?.contains("flex")
             || row.descendants().filter_map(ElementRef::wrap).any(|e| {
-                !matches!(e.value().name(), "div" | "p" | "span" | "br")
-                    || hidden(e, true, &empty, false, false)
-                    || hidden_control(e)
-                    || access_marker(e)
+                !matches!(e.value().name(), "div" | "p" | "span" | "br") || !public_element(e)
             })
         {
             return None;
@@ -5435,7 +5417,7 @@ fn numeric_image_caption(panel: ElementRef) -> Option<String> {
     let empty = HashSet::new();
     if [panel, caption, source]
         .into_iter()
-        .any(|e| hidden(e, true, &empty, false, false) || hidden_control(e) || access_marker(e))
+        .any(|e| !public_element(e))
     {
         return None;
     }
@@ -5761,7 +5743,7 @@ fn rate_heading(p: ElementRef, text: &str) -> Option<String> {
 }
 
 fn plain_data(e: ElementRef) -> bool {
-    e.child_elements().next().is_none() && public_cell(e)
+    e.child_elements().next().is_none() && public_element(e)
 }
 // A main column may share a wrapper with a sidebar, or sit in an old
 // layout table. Recover only one sustained run of visible editorial prose.
@@ -5807,7 +5789,7 @@ fn wrapped_reporting(doc: &Html) -> Option<String> {
         let mut paragraphs = Vec::new();
         for p in column
             .child_elements()
-            .filter(|e| e.value().name() == "p" && public_cell(*e))
+            .filter(|e| e.value().name() == "p" && public_element(*e))
         {
             if p.descendants()
                 .filter_map(ElementRef::wrap)
@@ -5844,7 +5826,7 @@ fn wrapped_reporting(doc: &Html) -> Option<String> {
     found
 }
 
-fn public_cell(e: ElementRef) -> bool {
+fn public_element(e: ElementRef) -> bool {
     !hidden_control(e) && !access_marker(e) && !hidden(e, true, &HashSet::new(), false, false)
 }
 
@@ -5867,7 +5849,7 @@ fn comparison_row(p: ElementRef, text: &str) -> Option<String> {
         return None;
     }
     let header = items.next()?;
-    if header.value().name() != "div" || !public_cell(header) {
+    if header.value().name() != "div" || !public_element(header) {
         return None;
     }
     let mut values = row.child_elements().skip(1);
@@ -5877,7 +5859,7 @@ fn comparison_row(p: ElementRef, text: &str) -> Option<String> {
         if key.value().name() != "div"
             || !plain_data(key)
             || wrapper.value().name() != "div"
-            || !public_cell(wrapper)
+            || !public_element(wrapper)
             || wrapper.child_elements().nth(1).is_some()
         {
             return None;
@@ -12905,6 +12887,9 @@ fn parse_page(
         {
             passages.retain(|p| p.id == *lead);
         }
+    }
+    if let [heading] = headings.as_slice() {
+        competing_panels::article_tab(&mut passages, doc, *heading, &title, url);
     }
     competing_panels::filter(&mut passages, doc);
     let mut text = (update_count >= 3)

@@ -4,6 +4,91 @@ const A: &str = "The central bank has lowered its benchmark rate by half a point
 const B: &str = "The change will take effect in the first quarter and affect all new loans.";
 const DISTRACTOR: &str =
     "A much longer article about local baseball leads the rest of this week's news.";
+
+#[test]
+fn a_deck_and_photo_credit_do_not_displace_the_corroborated_nested_report() {
+    let intro = "The new interest rate was announced after the central bank met in the capital.";
+    let photo = "A photograph of the central bank's headquarters on the morning of the meeting.";
+    let end = "Existing mortgages will keep their original rates until they are renewed next year.";
+    let html = format!(
+        r#"<title>{TITLE}</title><meta property="og:type" content="article"><meta property="og:title" content="{TITLE}">
+        <meta property="og:url" content="https://example.org/bank">
+        <script type="application/ld+json">{{"@type":"NewsArticle","headline":"{TITLE}","articleBody":"{A} {B} {end}"}}</script>
+        <main><article class="article-body"><div><h1>{TITLE}</h1><p>{intro}</p><figure><figcaption><p>{photo}</p></figcaption></figure></div>
+        <article class="report"><p>{A}</p><p>{B}</p><h2>Existing mortgages</h2><p>{end}</p></article>
+        </article><article><h2>Related</h2><p>{DISTRACTOR}</p></article></main>"#
+    );
+    let extract = |page: &str| parse_with_url(page, "https://example.org/bank", "en");
+    let parsed = extract(&html);
+    for fact in [A, B, end] {
+        assert!(parsed.text.contains(fact), "{}", parsed.text);
+    }
+    assert!(!parsed.text.contains(DISTRACTOR));
+    let footer = html.replace(
+        "</article>\n        </article>",
+        "</article><div><p>More topics</p></div></article>",
+    );
+    assert_ne!(html, footer);
+    assert!(extract(&footer).text.contains(end));
+    let cards = html
+        .replace("<h2>Existing", "<aside><a href='/markets'><h3>Markets</h3></a></aside><h2>Existing")
+        .replacen("</article>", "</article><div><p>Get the latest market alerts and the closing report. <a href='/signup'>Sign up here</a></p></div>", 1);
+    assert!(extract(&cards).text.contains(end));
+    for other in [
+        html.replace("class=\"report\"", "data-page-url='/another'"),
+        html.replace("class=\"report\"", "hidden"),
+        html.replace("class=\"report\"", "data-status='draft'"),
+        html.replace("class=\"report\">", "><h1>Another story</h1>"),
+        html.replace(
+            "class=\"report\">",
+            "><h2><a href='/other'>Related news</a></h2>",
+        ),
+        html.replace(
+            "\"headline\":",
+            "\"url\":\"https://example.org/wrong\",\"headline\":",
+        ),
+        html.replace(
+            "\"headline\":",
+            "\"mainEntityOfPage\":{\"url\":\"https://example.org/other\"},\"headline\":",
+        ),
+        html.replace(
+            &format!("<p>{B}</p>"),
+            &format!("<p data-status='draft'>{B}</p>"),
+        ),
+        html.replace(
+            &format!("<p>{B}</p>"),
+            &format!("<p><span data-status='draft'>{B}</span></p>"),
+        ),
+        format!(
+            r#"{html}<script type="application/ld+json">{{"@type":"NewsArticle","isDeleted":true}}</script>"#
+        ),
+        html.replace(&format!("{A} {B} {end}"), DISTRACTOR),
+        html.replace(&format!("<p>{A}</p>"), &format!("<p>{DISTRACTOR}</p>")),
+    ] {
+        let text = extract(&other).text;
+        assert!(!text.contains(end) && !text.contains(DISTRACTOR), "{text}");
+    }
+    let primary = "For the first time, inflation was below target during every month of the year.";
+    let expanded = html.replace("<figure>", &format!("<p>{primary}</p><figure>"));
+    assert!(extract(&expanded).text.contains(primary));
+    for extra in [
+        "<p>A court later blocked the plan.</p><p>Construction remains on hold.</p><p>The city will appeal on Monday.</p>",
+        "<p>A court later blocked the plan. The <a href='/order'>judge</a> said the decision would remain in force for all projects.</p>",
+    ] {
+        for expanded in [
+            html.replace("<figure>", &format!("{extra}<figure>")),
+            html.replacen("</article>", &format!("</article>{extra}"), 1),
+        ] {
+            assert!(extract(&expanded).text.contains("A court later blocked the plan."));
+        }
+    }
+    let short = html
+        .replace(A, "Brief.")
+        .replace(B, "Summary.")
+        .replace(end, "More.");
+    assert!(extract(&short).text.contains(intro));
+}
+
 fn page(lead: &str) -> String {
     format!(
         r#"<meta property="og:type" content="article"><meta property="og:title" content="{TITLE}"><main>{lead}<section><h1>A very long and entirely different story about baseball</h1><article>{}</article></section></main>"#,

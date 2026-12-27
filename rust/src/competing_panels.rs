@@ -95,6 +95,123 @@ fn teaser_list(rows: &[Passage], doc: &scraper::Html) -> bool {
     urls.len() >= 3
 }
 
+// Tabs can put a full methodology or directory next to the report. Only
+// resolve that competition when the one visible headline and substantial
+// reporting are together inside the one selected pane.
+pub(super) fn article_tab(
+    rows: &mut Vec<Passage>,
+    doc: &scraper::Html,
+    h: ElementRef,
+    title: &str,
+    url: &str,
+) {
+    let mut parents = h.ancestors().filter_map(ElementRef::wrap);
+    let Some(article) = parents.find(|e| e.value().name() == "article") else {
+        return;
+    };
+    let Some(pane) = parents.next() else { return };
+    let tab = |e| named(e, "pane") || named(e, "tab-pane");
+    let selected = |e| named(e, "on") || named(e, "active") || named(e, "is-active");
+    if !tab(pane)
+        || !selected(pane)
+        || super::owner_layout::article_conflict(article, url)
+        || super::owner_layout::article_conflict(pane, url)
+        || article
+            .descendent_elements()
+            .any(super::owner_layout::linked_heading)
+    {
+        return;
+    }
+    let conflict = |n| super::owner_layout::article_conflict(n, url);
+    let (mut first, mut second) = (None, None);
+    for row in rows.iter().filter(|r| r.article == Some(article.id())) {
+        let Some(e) = doc.tree.get(row.id).and_then(ElementRef::wrap) else {
+            return;
+        };
+        if e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .take_while(|n| *n != article)
+            .chain(e.descendants().filter_map(ElementRef::wrap))
+            .any(conflict)
+        {
+            return;
+        }
+        if e.value().name() == "p"
+            && row.unlinked
+            && row.score > 0
+            && row.text.chars().nth(39).is_some()
+        {
+            if row.text.ends_with('…') || row.text.ends_with("...") {
+                return;
+            }
+            if first.is_none() {
+                first = Some(row.text.as_str());
+            } else if first != Some(row.text.as_str()) && second.is_none() {
+                second = Some(row.text.as_str());
+            }
+        }
+    }
+    let (Some(first), Some(second)) = (first, second) else {
+        return;
+    };
+    let name = super::normalize(&h.text().collect::<String>());
+    use super::embedded::ArticleRecord;
+    match super::embedded::matching_report(doc, &name, url) {
+        ArticleRecord::Conflict => return,
+        ArticleRecord::Single(Some(body)) if !body.contains(first) || !body.contains(second) => {
+            return
+        }
+        ArticleRecord::Single(_) => (),
+        ArticleRecord::Missing => {
+            if [
+                Some(title),
+                super::open_graph(doc.root_element(), "og:title"),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_empty() && v != name)
+            {
+                return;
+            }
+        }
+    }
+    let siblings = pane
+        .prev_siblings()
+        .chain(pane.next_siblings())
+        .filter_map(ElementRef::wrap)
+        .filter(|e| tab(*e));
+    let mut inactive = std::collections::HashSet::new();
+    for sibling in siblings {
+        if selected(sibling)
+            || sibling.descendent_elements().any(|n| {
+                // A directory may use one article per single-paragraph card.
+                // A marked body or another multi-paragraph article competes.
+                article_body(n)
+                    || n.value().name() == "article"
+                        && n.descendent_elements()
+                            .filter(|v| v.value().name() == "p")
+                            .nth(1)
+                            .is_some()
+            })
+        {
+            return;
+        }
+        inactive.insert(sibling.id());
+    }
+    let other = |r: &Passage| {
+        doc.tree
+            .get(r.id)
+            .is_some_and(|n| n.ancestors().any(|a| inactive.contains(&a.id())))
+    };
+    if !inactive.is_empty()
+        && !rows
+            .iter()
+            .any(|r| (r.text.contains(first) || r.text.contains(second)) && other(r))
+    {
+        rows.retain(|r| !other(r));
+    }
+}
+
 pub(super) fn filter(rows: &mut Vec<Passage>, doc: &scraper::Html) {
     let mut marked = None;
     let mut substantial = false;
@@ -332,7 +449,7 @@ pub(super) fn stream_lead(
                     || !header
                         .descendent_elements()
                         .any(|t| t.value().name() == "time" && t.attr("datetime").is_some())
-                    || !ids.insert(header.attr("id")?.trim().to_owned())
+                    || !ids.insert(header.attr("id")?.trim())
                     || normalize(&header.text().collect::<String>()).contains(&heading)
                 {
                     return None;

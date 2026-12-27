@@ -2,6 +2,24 @@
 use super::{normalize, open_graph};
 use scraper::ElementRef;
 
+// A headline linking out to another page can introduce a recommendation
+// even if the link itself was dropped from the scored paragraphs.
+pub(super) fn linked_heading(e: ElementRef) -> bool {
+    let tag = e.value().name();
+    let standalone = matches!(tag, "strong" | "b")
+        && !e
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|v| v.value().name() == "p");
+    if !(tag == "h1" || super::heading_tag(tag) || standalone) {
+        return false;
+    }
+    let link = |a: ElementRef| {
+        a.value().name() == "a" && a.attr("href").is_some_and(|s| !s.starts_with('#'))
+    };
+    e.descendent_elements().any(link) || e.ancestors().filter_map(ElementRef::wrap).any(link)
+}
+
 // Keep the full address and every query value. A CMS can reorder distinct
 // query keys in its canonical link. Repeated values must retain their order.
 fn post_key(raw: &str) -> (&str, Vec<&str>) {

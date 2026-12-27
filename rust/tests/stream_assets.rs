@@ -1,5 +1,28 @@
 use emalpha_newspaper::parse;
 const STORY:&str="The council voted to sell the land for 1.5 million dollars after a lengthy meeting on Monday night. The proceeds will be used for much needed public housing.";
+
+#[test]
+fn an_ad_without_premium_inventory_is_not_a_story_access_flag() {
+    let page = format!(
+        r#"<body><div class="ad-container no-premium"><div>Advertisement</div></div>
+        <!--$?--><template id="B:0"></template><!--/$-->
+        <div hidden id="S:0"><article><p>{STORY}</p></article></div>
+        <script>$RC("B:0","S:0")</script>"#
+    );
+    assert_eq!(parse(&page, "en").text, STORY);
+    for bad in [
+        page.replace("no-premium", "premium"),
+        page.replace("no-premium", "no-premium premium-story"),
+        page.replace("no-premium", "no-premium-access"),
+        page.replace("ad-container", "story"),
+        page.replace("<article>", "<article data-level='premium'>"),
+        page.replace("<article>", "<article class='paywall'>"),
+        page.replace("id=\"S:0\"", "id=\"S:8\""),
+    ] {
+        assert_eq!(parse(&bad, "en").text, "", "{bad}");
+    }
+}
+
 #[test]
 fn literal_stylesheet_can_be_hosted_on_a_cdn() {
     let page = format!(

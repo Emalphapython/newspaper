@@ -29,6 +29,100 @@ fn separate_article_cannot_displace_a_story() {
 }
 
 #[test]
+fn a_completed_paragraph_obeys_the_same_story_boundary_as_a_text_div() {
+    let page = format!(
+        r#"<meta property="og:type" content="article"><body>
+        <main><article><h1>Public housing plan for January</h1><p>{LEAD}</p>
+        <!--$?--><template id="B:1"></template><!--/$--></article></main>
+        <div class="ad-slot no-premium"></div>
+        <div hidden id="S:1"><section><p>{A}</p><p>{B}</p></section></div>
+        <script>$RC("B:1","S:1")</script></body>"#
+    );
+    assert_eq!(parse(&page, "en").text, format!("{A}\n\n{B}"));
+    // A site-wide section label is not a competing story headline.
+    let labelled = page.replace(
+        "<main>",
+        "<main><section><h1>Jelajahi Berita</h1></section>",
+    );
+    assert_eq!(parse(&labelled, "en").text, format!("{A}\n\n{B}"));
+    let existing = page.replace("<div class=\"ad-slot no-premium\"></div>", "");
+    for valid in [
+        existing.replace("</body>", "<article hidden><h1>A related story</h1></article></body>"),
+        existing.replace("<section>", "<section><h2><a href='#budget'>Budget details</a></h2>"),
+        existing.replace("<article>", "<article itemid='https://example.org/story#article'>"),
+        existing.replace("</body>", r#"<script type="application/ld+json">{"@type":"Event","status":"upcoming"}</script></body>"#),
+    ] {
+        assert_ne!(valid, existing);
+        let text = parse(&valid, "en").text;
+        assert!(text.contains(A) && text.contains(B), "{text}");
+    }
+    let unrelated = "The local team travelled to the coast in preparation for the opening match of the season next week.";
+    for extra in [
+        format!("<p><span data-status='draft'>{unrelated}</span></p>"),
+        format!("<p data-visibility='private'>{unrelated}</p>"),
+        format!("<section data-status='draft'><p>{unrelated}</p></section>"),
+        format!("<p data-page-url='/different'>{unrelated}</p>"),
+        format!("<section role='complementary'><p>{unrelated}</p></section>"),
+    ] {
+        for at in ["<section>", "</section>"] {
+            let inserted = if at == "<section>" {
+                format!("{at}{extra}")
+            } else {
+                format!("{extra}{at}")
+            };
+            let mixed = page.replace(at, &inserted);
+            assert!(!parse(&mixed, "en").text.contains(unrelated));
+        }
+    }
+    let redirected = page.replace(
+        "<section>",
+        &format!("<section><h2><a href='/other'>Other news</a></h2><p>{unrelated}</p>"),
+    );
+    for copy in [
+        &redirected,
+        &redirected.replace(&format!("<p>{LEAD}</p>"), ""),
+    ] {
+        assert!(!parse(copy, "en").text.contains(unrelated));
+    }
+    for other in [
+        page.replace("hidden id=", "hidden data-visibility='private' id="),
+        page.replace(
+            "<!--$?-->",
+            "<strong><a href='/other'>Other news</a></strong><!--$?-->",
+        ),
+        page.replace(
+            "<section>",
+            "<section><b><a href='/other'>Other news</a></b>",
+        ),
+        page.replace(
+            "<!--$?-->",
+            "<h2><a href='/other'>A related story</a></h2><!--$?-->",
+        ),
+        page.replace("<section>", "<article><section>")
+            .replace("</section>", "</section></article>"),
+        page.replace("<section>", "<section data-status='draft'>"),
+        page.replace("<section>", "<section class='hidden'>"),
+        page.replace("<article>", "<article class='hidden'>"),
+        page.replace("<section>", "<section data-page-url='/another'>"),
+        page.replace("<section>", "<section role='complementary'>"),
+        page.replace("<section>", "<section><h1>Other news from the city</h1>"),
+        page.replace(
+            "<section>",
+            "<section><h2><a href='/other'>Other news</a></h2>",
+        ),
+        page.replace("<section>", "<section><article><h1>Other news</h1>")
+            .replace("</section>", "</article></section>"),
+        page.replace("<section>", "<section inert>"),
+        page.replace("<article>", "<article data-paid='true'>"),
+        format!(
+            r#"{page}<script type="application/ld+json">{{"@type":"NewsArticle","isDeleted":true}}</script>"#
+        ),
+    ] {
+        assert!(!parse(&other, "en").text.contains(A), "{other}");
+    }
+}
+
+#[test]
 fn style_dependent_completion_requires_literal_resources() {
     let lead = format!("<p>{LEAD}</p>");
     let html = page(&lead, "prose").replace(

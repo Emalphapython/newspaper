@@ -20,12 +20,11 @@ fn public_panels(doc: &Html, html: &str, url: &str, previous: &str) -> Option<(S
     static DENIED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)paywall|(?:subscriber|member)s?.only|isAccessibleForFree.{1,12}(?:false|0)|premium.{1,8}(?:true|paid|locked|subscriber)|premium[^a-z0-9-]{1,8}1\b").unwrap()
     });
-    if NUMERIC.is_match(html)
-        || doc
-            .root_element()
-            .descendants()
-            .filter_map(ElementRef::wrap)
-            .any(|e| e.value().name() == "meta" && premium_attribute(e))
+    if doc
+        .root_element()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .any(|e| e.value().name() == "meta" && premium_attribute(e))
     {
         return None;
     }
@@ -117,8 +116,7 @@ fn public_panels(doc: &Html, html: &str, url: &str, previous: &str) -> Option<(S
     let mut children = body.child_elements();
     let lead = children.next()?;
     let panels = children.next()?;
-    if blocked(lead)
-        || lead.descendants().filter_map(ElementRef::wrap).any(blocked)
+    if lead.descendants().filter_map(ElementRef::wrap).any(blocked)
         || blocked(panels)
         || lead.value().name() != "span"
         || !named(panels, "contents")
@@ -145,7 +143,7 @@ fn public_panels(doc: &Html, html: &str, url: &str, previous: &str) -> Option<(S
             .child_elements()
             .filter(|p| matches!(p.value().name(), "p" | "h2" | "h3"))
         {
-            if blocked(p) || p.descendants().filter_map(ElementRef::wrap).any(blocked) {
+            if p.descendants().filter_map(ElementRef::wrap).any(blocked) {
                 continue;
             }
             let line = super::visible_heading(p, &segments);
@@ -184,7 +182,11 @@ pub(super) fn extract(
     previous: &str,
 ) -> Option<(String, String)> {
     let mut slots = HashMap::new();
-    if stream_restricted(doc, html) {
+    if NUMERIC.is_match(html) {
+        return None;
+    }
+    let access = stream_access(doc, html);
+    if matches!(access, StreamAccess::Restricted) {
         return public_panels(doc, html, url, previous);
     }
     let segments = completed_segments(doc, &mut slots);
@@ -205,6 +207,10 @@ pub(super) fn extract(
             .is_some_and(|id| id.starts_with("P:"))
     });
     if story.is_empty() || (has_insertions && story.chars().nth(49).is_none()) {
+        return None;
+    }
+    if matches!(access, StreamAccess::AdLabel) && !verified_insert(visible, &segments, url, &story)
+    {
         return None;
     }
     // A busy main's own status label is only a placeholder for its
@@ -279,6 +285,13 @@ pub(super) fn extract(
     Some((article.title, story))
 }
 
+fn containing_segment(e: ElementRef, segments: &HashSet<&str>) -> Option<NodeId> {
+    e.ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|v| v.attr("id").is_some_and(|id| segments.contains(id)))
+        .map(|v| v.id())
+}
+
 // A summary, byline or footer may win before the story arrives. Require
 // substantial paragraphs in a completed segment and an article page. A
 // separate visible article must never be displaced by another story.
@@ -319,10 +332,7 @@ fn completes_story(
                 }
                 // Existing stories can use divs, lists or raw text. A different
                 // boundary cannot replace an independent visible story.
-                if !e
-                    .ancestors()
-                    .filter_map(ElementRef::wrap)
-                    .any(|v| v.attr("id").is_some_and(|id| segments.contains(id)))
+                if containing_segment(e, segments).is_none()
                     && e.text().map(str::trim).any(|part| {
                         part.chars().nth(11).is_some()
                             && previous.contains(part)
@@ -347,9 +357,7 @@ fn completes_story(
                 if text.chars().nth(79).is_some()
                     && story.contains(&text)
                     && (!div || (!*disputed && plain_article_line(e, url)))
-                    && e.ancestors()
-                        .filter_map(ElementRef::wrap)
-                        .any(|v| v.attr("id").is_some_and(|id| segments.contains(id)))
+                    && containing_segment(e, segments).is_some()
                 {
                     paragraphs += 1;
                 }
@@ -377,9 +385,6 @@ fn plain_article_line(e: ElementRef, url: &str) -> bool {
 // Restore insertion order without executing scripts. Move only top-level
 // stream containers, never a node into its own descendant.
 fn place_slots(doc: &Html, slots: &HashMap<&str, NodeId>) -> Option<Html> {
-    if slots.is_empty() {
-        return None;
-    }
     let mut ordered = doc.clone();
     let body = doc
         .root_element()
@@ -616,34 +621,121 @@ static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
 static NUMERIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:isAccessibleForFree[\\'"]*\s*[:=]\s*[\\'"]*0|(?:is)?premium[\\'"]*\s*[:=]\s*[\\'"]*1)\b"#).unwrap()
 });
-fn stream_restricted(doc: &Html, html: &str) -> bool {
-    NUMERIC.is_match(html)
-        || RESTRICTED.is_match(html)
-            && ((WALL.is_match(html) && !free_stream(doc, html))
-                || ACCESS.is_match(
-                    &html
-                        .replace(r#"svg\",\"premium\":true,\"uiColor"#, "")
-                        .replace(r#"png\",\"premium\":true,\"uiColor"#, ""),
-                )
-                || doc
-                    .root_element()
-                    .descendants()
-                    .filter_map(ElementRef::wrap)
-                    .any(premium_attribute))
+enum StreamAccess {
+    Open,
+    AdLabel,
+    Restricted,
 }
+
+fn stream_access(doc: &Html, html: &str) -> StreamAccess {
+    if !RESTRICTED.is_match(html) {
+        return StreamAccess::Open;
+    }
+    if (WALL.is_match(html) && !free_stream(doc, html))
+        || ACCESS.is_match(
+            &html
+                .replace(r#"svg\",\"premium\":true,\"uiColor"#, "")
+                .replace(r#"png\",\"premium\":true,\"uiColor"#, ""),
+        )
+    {
+        return StreamAccess::Restricted;
+    }
+    let mut access = StreamAccess::Open;
+    for e in doc
+        .root_element()
+        .descendent_elements()
+        .filter(|e| premium_attribute(*e))
+    {
+        if e.value().name() != "div"
+            || !e
+                .value()
+                .classes()
+                .any(|s| matches!(s, "ad" | "ad-slot" | "ad-container"))
+            || premium_flag(e, true)
+            || e.descendent_elements()
+                .any(|n| matches!(n.value().name(), "p" | "article" | "template"))
+        {
+            return StreamAccess::Restricted;
+        }
+        access = StreamAccess::AdLabel;
+    }
+    access
+}
+
+// An ad slot can exclude premium inventory. When this was the only
+// restriction, require the entire extraction to be one visible column
+// in a completed insertion. Checking just its first two paragraphs could
+// admit a different story or a draft farther down the page.
+fn verified_insert(doc: &Html, segments: &HashSet<&str>, url: &str, story: &str) -> bool {
+    let root = doc.root_element();
+    if super::embedded::disputed_publication(root, url) {
+        return false;
+    }
+    let mut parent = None;
+    let mut lines = Vec::new();
+    use super::owner_layout::linked_heading;
+    for e in root.descendent_elements() {
+        let tag = e.value().name();
+        if !(matches!(tag, "p" | "h1" | "strong" | "b") || super::heading_tag(tag))
+            || containing_segment(e, segments).is_none()
+        {
+            continue;
+        }
+        if linked_heading(e) {
+            return false;
+        }
+        if matches!(tag, "strong" | "b") {
+            continue;
+        }
+        let id = e.parent().map(|p| p.id());
+        let mut owner = false;
+        if tag == "h1"
+            || parent.is_some() && parent != id
+            || e.ancestors()
+                .chain(e.descendants())
+                .filter_map(ElementRef::wrap)
+                .any(|n| {
+                    if n.attr("id").is_some_and(|id| segments.contains(id)) {
+                        // Only the completed server slot may still be hidden.
+                        n.value()
+                            .attrs()
+                            .any(|(k, _)| !matches!(k, "id" | "hidden"))
+                            || n.prev_siblings()
+                                .find_map(ElementRef::wrap)
+                                .is_some_and(linked_heading)
+                    } else {
+                        n.value().name() == "article" && std::mem::replace(&mut owner, true)
+                            || super::owner_layout::article_conflict(n, url)
+                    }
+                })
+        {
+            return false;
+        }
+        parent = id;
+        lines.push(e.text().collect::<String>());
+    }
+    !lines.is_empty() && normalize(&lines.join(" ")) == normalize(story)
+}
+
 fn premium_attribute(e: ElementRef) -> bool {
+    premium_flag(e, false)
+}
+
+fn premium_flag(e: ElementRef, ignore_inventory: bool) -> bool {
     e.value().attrs().any(|(k, v)| {
-        if k == "class" && e.value().name() == "a" && e.attr("href").is_some() {
+        if k == "class" {
+            // An ad slot's inventory label says nothing about access to
+            // the surrounding article. Still check every other token.
+            let link = e.value().name() == "a" && e.attr("href").is_some();
             return v.split_ascii_whitespace().any(|class| {
                 class.to_ascii_lowercase().contains("premium")
-                    && !matches!(class, "bg-premium" | "hover:bg-premium-30")
+                    && !(link && matches!(class, "bg-premium" | "hover:bg-premium-30"))
+                    && !(ignore_inventory && class == "no-premium")
             });
         }
         k.to_ascii_lowercase().contains("premium")
-            || (matches!(
-                k,
-                "class" | "id" | "name" | "property" | "data-access" | "data-level"
-            ) && v.to_ascii_lowercase().contains("premium"))
+            || (matches!(k, "id" | "name" | "property" | "data-access" | "data-level")
+                && v.to_ascii_lowercase().contains("premium"))
             || (k == "content" && v.eq_ignore_ascii_case("premium"))
     })
 }
@@ -705,9 +797,7 @@ pub(super) fn streamed_body(e: ElementRef, segments: &HashSet<&str>) -> bool {
             .filter(|c| named(*c, "payload-richtext") && !named(*c, "cms-html"))
             .nth(1)
             .is_some()
-            && e.ancestors()
-                .filter_map(ElementRef::wrap)
-                .any(|a| a.attr("id").is_some_and(|id| segments.contains(id)))
+            && containing_segment(e, segments).is_some()
         {
             return true;
         }
@@ -750,12 +840,9 @@ fn website_story(doc: &Html, segments: &HashSet<&str>) -> bool {
             {
                 return None;
             }
-            let segment = h
-                .ancestors()
-                .filter_map(ElementRef::wrap)
-                .find(|a| a.attr("id").is_some_and(|id| segments.contains(id)))?;
+            let segment = containing_segment(h, segments)?;
             let title = normalize(&h.text().collect::<String>());
-            (!title.is_empty() && free_article_matching(h, Some(&title))).then_some(segment.id())
+            (!title.is_empty() && free_article_matching(h, Some(&title))).then_some(segment)
         });
     doc.root_element()
         .descendants()
@@ -767,9 +854,7 @@ fn website_story(doc: &Html, segments: &HashSet<&str>) -> bool {
                     .filter(|v| {
                         matches!(v.value().name(), "p" | "li")
                             && v.text().flat_map(str::chars).nth(54).is_some()
-                            && v.ancestors()
-                                .filter_map(ElementRef::wrap)
-                                .any(|a| a.attr("id").is_some_and(|id| segments.contains(id)))
+                            && containing_segment(*v, segments).is_some()
                             && std::iter::once(*v)
                                 .chain(v.ancestors().filter_map(ElementRef::wrap))
                                 .all(|a| !hidden(a, false, segments, false, false))
@@ -980,13 +1065,7 @@ pub(super) fn published_deck(doc: &Html, title: &str) -> Option<String> {
     let mut deck = None;
     let mut published_subtitle = false;
     for e in elements().filter(|e| {
-        e.value().name() == "script"
-            && e.attr("type") == Some("application/ld+json")
-            && e.attr("src").is_none()
-            && !e
-                .ancestors()
-                .filter_map(ElementRef::wrap)
-                .any(|a| a.value().name() == "template")
+        super::embedded::active_script(*e) && e.attr("type") == Some("application/ld+json")
     }) {
         let Some(raw) = e
             .text()
@@ -1026,6 +1105,13 @@ pub(super) fn published_deck(doc: &Html, title: &str) -> Option<String> {
             return None;
         }
     }
+    let blocked = |a| {
+        hidden(a, true, &segments, false, false)
+            || super::noneditorial_detail(a)
+            || super::sponsored_element(a)
+            || super::access_marker(a)
+            || id_or_class(a).any(|s| RESTRICTED.is_match(s))
+    };
     for h in elements().filter(|e| e.value().name() == "h1") {
         let Some(d) = super::next_element(h) else {
             continue;
@@ -1041,11 +1127,7 @@ pub(super) fn published_deck(doc: &Html, title: &str) -> Option<String> {
             .any(|a| {
                 article |= a.value().name() == "article";
                 complete |= a.attr("id").is_some_and(|id| segments.contains(id));
-                hidden(a, true, &segments, false, false)
-                    || super::noneditorial_detail(a)
-                    || super::sponsored_element(a)
-                    || super::access_marker(a)
-                    || id_or_class(a).any(|s| RESTRICTED.is_match(s))
+                blocked(a)
             })
         {
             continue;
@@ -1095,14 +1177,7 @@ pub(super) fn published_deck(doc: &Html, title: &str) -> Option<String> {
     for e in [h, d] {
         if std::iter::once(e)
             .chain(e.ancestors().filter_map(ElementRef::wrap))
-            .any(|a| {
-                hidden(a, true, &segments, false, false)
-                    || super::noneditorial_detail(a)
-                    || super::sponsored_element(a)
-                    || super::access_marker(a)
-                    || premium_attribute(a)
-                    || id_or_class(a).any(|s| RESTRICTED.is_match(s))
-            })
+            .any(|a| blocked(a) || premium_attribute(a))
         {
             return None;
         }
