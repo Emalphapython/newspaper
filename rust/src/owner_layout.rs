@@ -23,15 +23,24 @@ fn generated_post_class(token: &str) -> bool {
 // When a new recovery depends on visible corroboration, do not infer
 // permission from publisher-specific state flags. Check the whole path.
 pub(super) fn uncertain_source(e: ElementRef, url: &str) -> bool {
+    ["data-post-id", "data-story-id", "data-article-id"]
+        .into_iter()
+        .any(|key| e.attr(key).is_some())
+        || article_conflict(e, url)
+}
+
+// An internal publishing ID on the article itself does not contradict
+// its exact headline. Replies, visibility and URL conflicts still matter.
+pub(super) fn article_conflict(e: ElementRef, url: &str) -> bool {
     super::unrelated_detail(e)
-        || super::story_focus::conflicts(e, url)
+        || super::story_focus::conflicting_context(e, url)
         || matches!(e.value().name(), "dialog" | "details" | "svg")
         || e.value().attrs().any(|(key, value)| match key {
             "style" => {
                 let text = value.to_ascii_lowercase();
                 text.contains("opacity") || text.contains("content-visibility")
             }
-            "data-comment-id" | "data-reply-id" | "data-post-id" | "data-story-id" => true,
+            "data-comment-id" | "data-reply-id" => true,
             _ => key.strip_prefix("data-").is_some_and(|state| {
                 state.split(['-', '_']).any(|word| match word {
                     "public" | "accessible" | "published" => !matches!(value, "true" | "1"),

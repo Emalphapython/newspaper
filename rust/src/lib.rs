@@ -12842,20 +12842,19 @@ fn parse_page(
         }
     }
     competing_panels::filter(&mut passages, doc);
-    let preferred = if update_count < 3 {
-        story_focus::page_article(&passages, doc, &headings, &title, segments, url).map(
-            |(owner, headline)| {
-                h1 = headline.to_owned();
-                owner
-            },
-        )
-    } else {
-        None
-    };
     let mut text = (update_count >= 3)
         .then(|| competing_panels::updates(&passages, doc, url))
         .flatten()
         .unwrap_or_else(|| {
+            // Several posts can each have their own publication time. Only
+            // a verified live stream takes priority over the page headline.
+            let preferred = story_focus::page_article(
+                &passages, doc, &headings, &title, segments, url,
+            )
+            .map(|(owner, headline)| {
+                h1 = headline.to_owned();
+                owner
+            });
             select_body(
                 passages,
                 doc,

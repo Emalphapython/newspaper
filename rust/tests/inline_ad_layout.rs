@@ -10,6 +10,46 @@ fn page(class: &str, summary: &str) -> String {
     format!("<meta property='og:description' content='{summary}'><main><article><h1>新しい通学路</h1><section class='{class}'><div><p><span>{LEAD}</span></p></div><div class='ad'><p>{AD}</p></div><h2>安全対策</h2><p>{DETAIL}</p></section></article></main>")
 }
 
+fn story_layout(base: &str, region: &str) -> String {
+    format!(
+        "<meta property='og:type' content='article'>
+         <meta property='og:title' content='新しい通学路'>
+         <section class='{base} {base}--ads-{region}'>
+         <div class='grid {base}__wrapper'><main class='{base}__main'>
+         <header><h1>来年の春から小学校の通学路が変わります</h1></header>
+         <article class='{base}__content'><p>{LEAD}</p>
+         <div class='ad-slot'><p>{AD}</p></div><p>{DETAIL}</p></article>
+         </main><aside><p>{AD}</p></aside></div></section><section><h2>関連記事</h2></section>"
+    )
+}
+
+#[test]
+fn a_regional_ad_setting_does_not_hide_the_main_article() {
+    for (base, region) in [("daily", "east"), ("news-room", "pt"), ("report", "jp")] {
+        let layout = story_layout(base, region);
+        let story = parse(&layout, "ja");
+        assert_eq!(story.text, format!("{LEAD}\n\n{DETAIL}"));
+    }
+}
+
+#[test]
+fn a_placement_modifier_never_cancels_an_independent_ad_or_visibility_signal() {
+    let layout = story_layout("daily", "east");
+    for bad in [
+        layout.replace("--ads-east", "--ads-east ad"),
+        layout.replace("--ads-east", "--ads-east promo"),
+        layout.replace("--ads-east", "--ads-sponsored"),
+        layout.replace("daily daily--", "slot daily--"),
+        layout.replace("daily__content", "other__content"),
+        layout.replace("<article ", "<article hidden "),
+        layout.replace("<section class", "<section hidden class"),
+        layout.replace("<main ", "<main data-sponsored='true' "),
+        layout.replace("<h1>", "<h1 hidden>"),
+    ] {
+        assert!(!parse(&bad, "ja").text.contains(LEAD), "{bad}");
+    }
+}
+
 #[test]
 fn placement_scope_keeps_the_story_but_not_nested_ads() {
     for class in ["article_inline_ad_target", "story-inline-ad-target"] {
