@@ -20,6 +20,61 @@ fn named_subheading_belongs_to_the_visible_preview() {
     );
     let result = |s: &str| parse_with_url(s, url, "en").text;
     assert_eq!(result(&page), format!("{detail}\n\n{LEAD}"));
+    // Search metadata sometimes includes an extra company description.
+    // Only a confirmed article opening may break the tie when the visible
+    // and social headlines differ in whitespace.
+    let alternate = "Bank, the rural lender, announces branch expansion plan";
+    let with_opening = format!(
+        r#"<title>{alternate} | Finance</title>
+        <meta property="og:type" content="article">
+        <meta property="og:description" content="{LEAD}">{page}"#
+    );
+    let variant = with_opening.replace(
+        &format!("content=\"{title}\""),
+        &format!("content=\"{}\"", title.replace(' ', "\u{3000}")),
+    );
+    let parsed = parse_with_url(&variant, url, "en");
+    assert_eq!(parsed.title, title);
+    assert_eq!(parsed.text, format!("{detail}\n\n{LEAD}"));
+    for unrelated in [
+        variant.replace("<header>", "<header data-story-url='/sports'>"),
+        variant.replace("<h2 ", "<h2 data-article-url='/sports' "),
+        variant.replace("<h2 ", "<h2 data-accessible='false' "),
+        variant.replace("<h2 ", "<h2 style='content-visibility:hidden' "),
+        variant.replace(
+            &format!(">{title}</h1>"),
+            &format!("><a href='/sports'>{title}</a></h1>"),
+        ),
+    ] {
+        assert_ne!(unrelated, variant);
+        assert!(!result(&unrelated).contains(detail), "{unrelated}");
+    }
+    for conflicting in [
+        variant.replacen(LEAD, "Other topic", 1),
+        variant.replace("content=\"article\"", "content=\"website\""),
+        variant.replace("Bank\u{3000}announces", "Bank\u{3000}denies"),
+    ] {
+        assert_eq!(parse_with_url(&conflicting, url, "en").title, alternate);
+        assert!(!result(&conflicting).contains(detail));
+    }
+    // Template whitespace is not a different story. Preserve exact
+    // word boundaries, punctuation and case in ownership checks.
+    for equivalent in [
+        format!("{title} "),
+        format!("\t{title}\n"),
+        title.replace(' ', "\u{a0} \u{3000}"),
+    ] {
+        let changed = page.replacen(title, &equivalent, 1);
+        assert_eq!(result(&changed), format!("{detail}\n\n{LEAD}"), "{changed}");
+        assert!(!result(&changed.replace("<h2 ", "<h2 data-private='true' ")).contains(detail));
+    }
+    for different in [
+        title.replace("branch expansion", "branchexpansion"),
+        title.replace("branch expansion", "branch, expansion"),
+        title.to_lowercase(),
+    ] {
+        assert!(!result(&page.replacen(title, &different, 1)).contains(detail));
+    }
     let shallow = page
         .replace("<div><div><div>", "<div>")
         .replace("</div></div></div>", "</div>");
@@ -66,6 +121,27 @@ fn named_subheading_belongs_to_the_visible_preview() {
             "{other} {text}"
         );
     }
+}
+
+#[test]
+fn spaced_social_headline_cannot_displace_a_different_proven_owner() {
+    let title = "Bank, the rural lender, announces branch expansion plan";
+    let detail = "By July the lender will have opened its first six new offices in the south.";
+    let closing = "The plan will add a hundred permanent jobs in the region over three years.";
+    let head = format!(
+        r#"<title>{title} | Finance</title>
+        <meta property="og:title" content="Bank  announces  branch  expansion  plan">
+        <meta property="og:type" content="article">
+        <meta property="og:description" content="{LEAD}">
+        <h1>Bank announces branch expansion plan</h1><p>{LEAD}</p>"#
+    );
+    let page = format!(
+        r#"{head}<article-view title="{title}" :is-teaser-reading="true">
+        <template v-slot:article-text="slotProps"><p>{detail}</p><p>{closing}</p></template></article-view>"#
+    );
+    let parsed = parse_with_url(&page, "https://news.example/banking", "en");
+    assert_eq!(parsed.title, title);
+    assert_eq!(parsed.text, format!("{LEAD}\n\n{detail}\n\n{closing}"));
 }
 
 #[test]

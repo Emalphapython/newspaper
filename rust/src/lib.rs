@@ -8773,8 +8773,8 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         }
     }
     if markers.first_element && !article.text.is_empty() && article.text.len() < 3000 {
-        if let Some(text) = public_previews::named_deck(&doc, url, &article) {
-            article.text = text;
+        if let Some(preview) = public_previews::named_deck(&doc, url, &article) {
+            (article.title, article.text) = preview;
         }
     }
     if markers.markdown
