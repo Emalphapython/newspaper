@@ -255,3 +255,149 @@ pub(super) fn updates(rows: &[Passage], doc: &scraper::Html, request: &str) -> O
     }
     (ids.len() >= 3).then(|| copy.join("\n\n"))
 }
+
+// An archive can put the current report above older, independently headed
+// stories. Only return a paragraph already accepted by the visible text pass.
+pub(super) fn stream_lead(
+    rows: &[Passage],
+    doc: &scraper::Html,
+    request: &str,
+    headings: &[ElementRef],
+    title: &str,
+) -> Option<String> {
+    use super::{embedded, next_element, normalize, owner_layout, SENTENCE_ENDS};
+    let [h] = headings else { return None };
+    let p = next_element(*h).filter(|p| p.value().name() == "p")?;
+    let line = rows.iter().find(|r| {
+        r.id == p.id() && r.score > 0 && r.unlinked && r.paragraph && r.article.is_none()
+    })?;
+    let lead = &line.text;
+    let page = url::Url::parse(request).ok()?;
+    // Never map a post query or fragment to the general page. Page numbers
+    // are significant, and path aliases need their own identity evidence.
+    if !matches!(page.scheme(), "http" | "https")
+        || page.fragment().is_some()
+        || page.password().is_some()
+        || !page.username().is_empty()
+        || page.query()?.strip_prefix("page=")?.parse::<u32>().ok()? < 2
+        || !lead.ends_with(SENTENCE_ENDS)
+        || lead.ends_with("...")
+        || lead.chars().nth(79).is_none()
+    {
+        return None;
+    }
+    let root = doc.root_element();
+    let meta = |name| embedded::unique_meta(root, request, name);
+    let heading = normalize(&h.text().collect::<String>());
+    let suffix = title.strip_prefix(&heading)?;
+    if heading.chars().nth(11).is_none()
+        || !(suffix.is_empty() || suffix.starts_with(", ") || suffix.starts_with(" - "))
+        || meta("og:type")? != "website"
+        || meta("og:title")? != title
+        || meta("og:url")? != request
+        || meta("og:description")? != lead
+        || embedded::conflicting_url(root, request)
+        || h.descendants()
+            .chain(p.descendants())
+            .chain(h.ancestors())
+            .filter_map(ElementRef::wrap)
+            .any(|n| {
+                matches!(n.value().name(), "a" | "article" | "aside")
+                    || owner_layout::uncertain_source(n, request)
+            })
+    {
+        return None;
+    }
+
+    // All competing report bodies must belong to one ordered stream. Do not
+    // truncate a separate article or a second paragraph outside the list.
+    let main = h
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|e| e.value().name() == "main")?;
+    let mut list = None;
+    let mut ids = std::collections::HashSet::new();
+    for e in main.descendent_elements() {
+        match e.value().name() {
+            "article" => {
+                let item = e.parent().and_then(ElementRef::wrap)?;
+                let parent = item.parent().and_then(ElementRef::wrap)?;
+                let header = e.child_elements().next()?;
+                if item.value().name() != "li"
+                    || parent.value().name() != "ol"
+                    || list
+                        .replace(parent.id())
+                        .is_some_and(|id| id != parent.id())
+                    || !matches!(header.value().name(), "h2" | "h3")
+                    || !header
+                        .descendent_elements()
+                        .any(|t| t.value().name() == "time" && t.attr("datetime").is_some())
+                    || !ids.insert(header.attr("id")?.trim().to_owned())
+                    || normalize(&header.text().collect::<String>()).contains(&heading)
+                {
+                    return None;
+                }
+            }
+            "p" if e != p && !e.ancestors().take(12).any(|a| Some(a.id()) == list) => return None,
+            _ => {}
+        }
+    }
+    if ids.len() < 3 || ids.contains("") {
+        return None;
+    }
+    // Corroborate page identity only. Never extract text from a feed's JSON.
+    let mut scripts = root
+        .descendent_elements()
+        .filter(|s| embedded::structured_script(*s));
+    let raw = scripts.next()?.text().next()?;
+    if raw.len() > 262_144 || scripts.next().is_some() {
+        return None;
+    }
+    let data: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if embedded::disputed_state(&data) {
+        return None;
+    }
+    let graph = data["@graph"].as_array()?;
+    let mut streams = graph.iter().filter(|v| v["@type"] == "LiveBlogPosting");
+    let stream = streams.next()?;
+    if streams.next().is_some()
+        || stream["url"] != request
+        || stream["isAccessibleForFree"] != true
+        || graph.iter().any(|v| {
+            v.get("url").is_some_and(|u| u != request)
+                || v.get("headline")
+                    .is_some_and(|t| !t.as_str().is_some_and(|s| s.starts_with(&heading)))
+                || v.get("description").is_some_and(|d| d != lead.as_str())
+                || v.get("articleBody").is_some()
+        })
+    {
+        return None;
+    }
+    // An active feed may still be reporting on this exact headline.
+    let day = |v: &serde_json::Value| {
+        let stamp = v.as_str()?;
+        if !stamp.ends_with('Z') {
+            return None;
+        }
+        let date = super::date::resolve("", &[stamp.to_owned()])?;
+        Some(date.get(..10)?.to_owned())
+    };
+    let end = day(&stream["coverageEndTime"])?;
+    for update in stream["liveBlogUpdate"].as_array()? {
+        let fragment = update["@id"]
+            .as_str()?
+            .strip_prefix(request)?
+            .strip_prefix('#')?;
+        if day(&update["datePublished"])? >= end
+            || !ids.remove(fragment.strip_prefix("post-").unwrap_or(fragment))
+            || update["mainEntityOfPage"]["@id"] != request
+            || update["headline"].as_str()?.contains(heading.as_str())
+            || update["articleBody"]
+                .as_str()
+                .is_some_and(|b| b.contains(lead.as_str()))
+        {
+            return None;
+        }
+    }
+    ids.is_empty().then(|| lead.clone())
+}
