@@ -9,6 +9,7 @@ __license__ = 'MIT'
 __copyright__ = 'Copyright 2014, Lucas Ou-Yang'
 
 import codecs
+import copy
 import hashlib
 import logging
 import os
@@ -417,6 +418,10 @@ def extend_config(config, config_items):
     Users just need to pass in a named param to this source and we can
     dynamically generate a config object for it.
     """
+    # An explicit engine override is local to this Article or Source. Never
+    # switch a previously constructed object using the same configuration.
+    if "parser_engine" in config_items:
+        config = copy.copy(config)
     for key, val in list(config_items.items()):
         if hasattr(config, key):
             setattr(config, key, val)

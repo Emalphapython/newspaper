@@ -10,7 +10,9 @@ __author__ = 'Lucas Ou-Yang'
 __license__ = 'MIT'
 __copyright__ = 'Copyright 2014, Lucas Ou-Yang'
 
+from importlib.util import find_spec
 import logging
+import os
 
 from .parsers import Parser
 from .text import (StopWords, StopWordsArabic, StopWordsChinese,
@@ -18,9 +20,19 @@ from .text import (StopWords, StopWordsArabic, StopWordsChinese,
 from .version import __version__
 
 log = logging.getLogger(__name__)
+# Only the combined distribution contains a package-local extension.
+_DEFAULT_ENGINE = "rust" if find_spec(__package__ + ".emalpha_newspaper") else "python"
 
 
 class Configuration(object):
+    # Previously pickled configs have no engine setting.
+    parser_engine = "python"
+
+    def checked_parser_engine(self):
+        if self.parser_engine not in ("python", "rust"):
+            raise ValueError("Unknown parser engine. Choose 'python' or 'rust'.")
+        return self.parser_engine
+
     def __init__(self):
         """
         Modify any of these Article / Source properties
@@ -43,6 +55,7 @@ class Configuration(object):
 
         # Set this to false if you don't care about getting images
         self.fetch_images = True
+        self.parser_engine = os.environ.get("NEWSPAPER_ENGINE", _DEFAULT_ENGINE)
         self.image_dimension_ration = 16 / 9.0
 
         # Follow meta refresh redirect when downloading

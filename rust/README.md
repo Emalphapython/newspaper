@@ -162,6 +162,22 @@ The standalone Rust crate does not download pages, discover sources,
 summarize or extract keywords. Language-specific segmentation, article
 boundaries and full dateutil grammar remain incomplete.
 
+An explicit `parser_engine="python"` or `parser_engine="rust"` is local
+to that article even if another caller shares its configuration. These
+lowercase values also apply to `NEWSPAPER_ENGINE`. An invalid effective
+setting raises `ValueError` during construction, before a caller can
+misinterpret it as a failed download. Old serialized configurations
+without an engine setting retain Python behavior. An empty Rust body
+stays empty so the caller can retry. There is no automatic Python parse
+on a Rust miss.
+
+Run the offline API checks from the repository root with the standalone
+extension installed.
+
+```sh
+python -m unittest rust.test_article_api rust.test_compatibility rust.test_offline_state
+```
+
 ### Combined newspaper3k wheel
 
 From the repository root with Maturin and the fork dependencies installed,
@@ -179,6 +195,10 @@ API. Use the wheel in place of the pinned newspaper3k dependency in a
 test environment. Build for the target platform and test before rollout.
 Set `NEWSPAPER_ENGINE=python` and restart to switch back to Python.
 Reinstall the pinned fork for a complete rollback.
+
+The combined wheel is for in-process testing. A shadow that invokes Rust
+separately still needs the Python parser as its reference. Installing the
+combined wheel with its defaults in that shadow would compare Rust with itself.
 
 ### Reading saved article sections
 
