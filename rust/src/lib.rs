@@ -8808,6 +8808,17 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = body;
         }
     }
+    if article.text.ends_with('%')
+        && html.contains("\"ItemList\"")
+        && !*recovery_blocked
+        && !*embedded_blocked
+    {
+        if let Some(profile) = quote_header::profile(&doc, url, &article) {
+            // Even prices for other instruments may be the components
+            // of an index. Add the subject without losing any prices.
+            article.text = format!("{profile}\n\n{}", article.text);
+        }
+    }
     if markers.paywalled_content {
         if let Some(preview) = paid_preview(&doc, &article.text)
             .or_else(|| public_summary(&doc, &article.text))
@@ -9099,6 +9110,15 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = text;
         }
     }
+    if markers.comment_body
+        && (article.text.is_empty() || interstitial(&article.text) || notice_only(&article.text))
+        && !*recovery_blocked
+        && !*embedded_blocked
+    {
+        if let Some(text) = owner_layout::corroborated_post(doc.root_element(), url) {
+            article.text = text;
+        }
+    }
     if article.text.is_empty()
         && (article.title.ends_with("...") || article.title.ends_with('…'))
         && !*recovery_blocked
@@ -9150,6 +9170,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     if encoded_pdf
         || offer_only
         || challenge
+        || masked_quotes_only(&article.text)
         || notice_only(&article.text)
         || interstitial(&article.text)
         || (article.text.ends_with("...") || article.text.ends_with('…'))
@@ -10687,6 +10708,22 @@ fn standalone_widget(text: &str) -> bool {
     }
 }
 
+// A loading grid can fill the output with prices for dummy symbols. Match
+// the whole grid, never strip rows from an article or a named security.
+fn masked_quotes_only(text: &str) -> bool {
+    if !text.starts_with(['+', '-']) || text.matches(" Aaaaaa").nth(2).is_none() {
+        return false;
+    }
+    static GRID: LazyLock<Regex> = LazyLock::new(|| {
+        const ROW: &str = r"[+-][0-9][0-9.,]*% [0-9][0-9.,]* [^%\n]{1,128} -?[0-9][0-9.,]*";
+        Regex::new(&format!(
+            r"\A(?:{ROW}(?: Aa*)+\n\n[0-9][0-9.,]*\n\n){{3,}}{ROW}\z"
+        ))
+        .unwrap()
+    });
+    GRID.is_match(text)
+}
+
 fn interstitial(text: &str) -> bool {
     if text.is_empty() || text.len() > 512 {
         return false;
@@ -10732,6 +10769,12 @@ fn interstitial(text: &str) -> bool {
             | "please complete the security check"
             | "this page is temporarily unavailable"
             | "this article has expired"
+            | "this post does not exist"
+            | "there are no comments on this post"
+            | "존재 하지 않는 게시물 입니다"
+            | "존재하지 않는 게시물입니다"
+            | "해당 게시물에 댓글이 없습니다"
+            | "この投稿は存在しません。"
             | "veuillez activer javascript pour continuer"
             | "por favor, habilita javascript para continuar"
             | "bitte aktivieren sie javascript, um fortzufahren"

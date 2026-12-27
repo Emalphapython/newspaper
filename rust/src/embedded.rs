@@ -723,6 +723,14 @@ pub(crate) fn microdata_body(doc: &Html, html: &str, title: &str, url: &str) -> 
 }
 
 pub(super) fn conflicting_url(root: ElementRef, url: &str) -> bool {
+    conflicting_url_with_alias(root, url, |_| false)
+}
+
+pub(super) fn conflicting_url_with_alias(
+    root: ElementRef,
+    url: &str,
+    canonical_alias: impl Fn(&str) -> bool,
+) -> bool {
     let base = std::cell::LazyCell::new(|| {
         if root
             .descendants()
@@ -747,6 +755,7 @@ pub(super) fn conflicting_url(root: ElementRef, url: &str) -> bool {
             {
                 e.attr("href").is_none_or(|href| {
                     href != url
+                        && !canonical_alias(href)
                         && !(href.starts_with('/')
                             && !href.starts_with("//")
                             && base
@@ -1001,23 +1010,37 @@ pub(crate) fn next_post(doc: &Html, url: &str, language: &str) -> Option<String>
 // Check explicit restrictions and publication state on the document and
 // its components. JSON nesting is bounded by serde_json's recursion limit.
 pub(super) fn disputed_state(v: &serde_json::Value) -> bool {
+    disputed_state_with(v, &[])
+}
+
+// A membership label can coexist with a verified public article. Only
+// use it as a veto where metadata is needed to identify ambiguous copy.
+pub(super) fn disputed_state_with(v: &serde_json::Value, extra_flags: &[&str]) -> bool {
     if let Some(items) = v.as_array() {
-        return items.iter().any(disputed_state);
+        return items
+            .iter()
+            .any(|item| disputed_state_with(item, extra_flags));
     }
     unpublished_or_restricted(v)
         || v.get("isPublic").is_some_and(|x| x != true)
         || !v["deletedAt"].is_null()
         || ["requiresLogin", "isRestricted", "isDeleted"]
             .iter()
+            .chain(extra_flags)
             .any(|k| v.get(*k).is_some_and(|x| x != false))
         || v.get("status")
             .is_some_and(|x| x != "published" && x != "publish")
-        || ["@graph", "mainEntity", "hasPart"]
-            .iter()
-            .any(|k| v.get(*k).is_some_and(disputed_state))
+        || ["@graph", "mainEntity", "hasPart"].iter().any(|k| {
+            v.get(*k)
+                .is_some_and(|item| disputed_state_with(item, extra_flags))
+        })
 }
 
 pub(super) fn disputed_publication(root: ElementRef, url: &str) -> bool {
+    disputed_publication_with(root, url, &[])
+}
+
+pub(super) fn disputed_publication_with(root: ElementRef, url: &str, extra_flags: &[&str]) -> bool {
     root.descendent_elements()
         .filter(|n| public_copy::structured_script(*n))
         .any(|script| {
@@ -1030,7 +1053,7 @@ pub(super) fn disputed_publication(root: ElementRef, url: &str) -> bool {
             let Ok(data) = serde_json::from_str::<serde_json::Value>(raw) else {
                 return true;
             };
-            disputed_state(&data)
+            disputed_state_with(&data, extra_flags)
         })
 }
 

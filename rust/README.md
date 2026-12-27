@@ -296,6 +296,26 @@ cargo test --locked --test standalone_widgets --test public_lead \
   --test promotional_tails --test editorial_columns --test fragmented_paragraphs
 ```
 
+R29V recovers a public post when a publisher reuses its comment layout
+for the original story. The local headline and page address must agree
+with the publisher, and the visible paragraphs must match the full
+description. A description alone never supplies the body. An explicit
+reply, a conflicting post ID or a restricted panel cannot confirm a story.
+The first candidate gets one check so nested replies stay inexpensive.
+
+A missing-post message, a no-comments message or an entire price grid
+with repeated masked names can otherwise stop a caller from retrying.
+These return empty on their own. Preserve reporting alongside the widget,
+named securities and financial ratings. When a page identifies its own
+subject and the only selection is a list of other instruments, put the
+matching visible profile first. Keep all selected prices because those
+figures can be the reason to read an index report. The price grid regression uses
+reconstructed paragraphs from paired text. The original HTML is unavailable.
+
+```sh
+cargo test --locked --test corroborated_post --test dashboard --test market --test quote_profiles
+```
+
 ## Offline verification
 
 From the repository root with the extension and Python dependencies installed:
