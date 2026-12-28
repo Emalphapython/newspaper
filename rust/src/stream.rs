@@ -1,6 +1,7 @@
 //! Completed server-rendered boundaries, including shells with a short summary.
 use super::{
-    free_article_matching, hidden, id_or_class, named, normalize, parse_document, RESTRICTED,
+    article_access, embedded, hidden, id_or_class, named, normalize, owner_layout, parse_document,
+    RESTRICTED,
 };
 use ego_tree::{iter::Edge, NodeId};
 use regex::Regex;
@@ -209,7 +210,9 @@ pub(super) fn extract(
     if story.is_empty() || (has_insertions && story.chars().nth(49).is_none()) {
         return None;
     }
-    if matches!(access, StreamAccess::AdLabel) && !verified_insert(visible, &segments, url, &story)
+    if matches!(access, StreamAccess::AdLabel)
+        && (embedded::disputed_publication(visible.root_element(), url)
+            || !verified_column(visible.root_element(), &segments, url, &story, None))
     {
         return None;
     }
@@ -260,7 +263,7 @@ pub(super) fn extract(
     {
         return None;
     }
-    if website && !website_story(visible, &segments) {
+    if website && !website_story(visible, &segments, url, &article.title, &story) {
         // Descriptions repeated in a site footer do not identify a story.
         let lead = description
             .filter(|d| d.chars().nth(119).is_some())
@@ -662,20 +665,55 @@ fn stream_access(doc: &Html, html: &str) -> StreamAccess {
     access
 }
 
-// An ad slot can exclude premium inventory. When this was the only
-// restriction, require the entire extraction to be one visible column
-// in a completed insertion. Checking just its first two paragraphs could
-// admit a different story or a draft farther down the page.
-fn verified_insert(doc: &Html, segments: &HashSet<&str>, url: &str, story: &str) -> bool {
-    let root = doc.root_element();
-    if super::embedded::disputed_publication(root, url) {
-        return false;
-    }
+// This fallback has no article declaration. An inner article, widget or
+// independently identified panel cannot borrow the page's headline.
+fn separate_panel(n: ElementRef, url: &str) -> bool {
+    matches!(n.value().name(), "article" | "figure" | "figcaption")
+        || owner_layout::uncertain_source(n, url)
+        || owner_layout::comment_markup(n)
+        || n.value().attrs().any(|(key, value)| match key {
+            "data-story-url" | "data-article-url" => value != url,
+            "slot" => value != "page-content",
+            "role" => !matches!(
+                value,
+                "main" | "presentation" | "none" | "generic" | "paragraph"
+            ),
+            "popover" | "itemscope" => true,
+            "style" => value.to_ascii_lowercase().contains("collapse"),
+            _ => false,
+        })
+}
+
+// Require the entire extraction to be one visible column. An ad inventory
+// exception cannot introduce a heading. A generic page may have its own
+// verified headline above the column in the same completed boundary.
+fn verified_column(
+    root: ElementRef,
+    segments: &HashSet<&str>,
+    url: &str,
+    story: &str,
+    heading: Option<NodeId>,
+) -> bool {
     let mut parent = None;
     let mut lines = Vec::new();
+    let mut after_heading = false;
     use super::owner_layout::linked_heading;
     for e in root.descendent_elements() {
         let tag = e.value().name();
+        // A new header or a freestanding link may introduce another story.
+        // Links inside the report's paragraphs are ordinary editorial text.
+        if after_heading
+            && (tag == "header"
+                || e.attr("role") == Some("heading")
+                || tag == "a"
+                    && e.attr("href").is_some()
+                    && !e
+                        .ancestors()
+                        .filter_map(ElementRef::wrap)
+                        .any(|a| a.value().name() == "p"))
+        {
+            return false;
+        }
         if !(matches!(tag, "p" | "h1" | "strong" | "b") || super::heading_tag(tag))
             || containing_segment(e, segments).is_none()
         {
@@ -689,7 +727,9 @@ fn verified_insert(doc: &Html, segments: &HashSet<&str>, url: &str, story: &str)
         }
         let id = e.parent().map(|p| p.id());
         let mut owner = false;
-        if tag == "h1"
+        let is_heading = Some(e.id()) == heading;
+        if (tag == "h1" && !is_heading)
+            || (heading.is_some() && !is_heading && (tag != "p" || !after_heading))
             || parent.is_some() && parent != id
             || e.ancestors()
                 .chain(e.descendants())
@@ -703,16 +743,22 @@ fn verified_insert(doc: &Html, segments: &HashSet<&str>, url: &str, story: &str)
                             || n.prev_siblings()
                                 .find_map(ElementRef::wrap)
                                 .is_some_and(linked_heading)
+                    } else if heading.is_some() {
+                        separate_panel(n, url)
                     } else {
                         n.value().name() == "article" && std::mem::replace(&mut owner, true)
-                            || super::owner_layout::article_conflict(n, url)
+                            || owner_layout::article_conflict(n, url)
                     }
                 })
         {
             return false;
         }
-        parent = id;
-        lines.push(e.text().collect::<String>());
+        if is_heading {
+            after_heading = true;
+        } else {
+            parent = id;
+            lines.push(e.text().collect::<String>());
+        }
     }
     !lines.is_empty() && normalize(&lines.join(" ")) == normalize(story)
 }
@@ -822,9 +868,13 @@ fn known_wrapper(e: ElementRef) -> bool {
                 .is_some_and(|p| named(p, "data-zoomable")))
 }
 
-fn website_story(doc: &Html, segments: &HashSet<&str>) -> bool {
-    // A completed segment can be the whole article on an og:type website.
-    // Corroborate its visible heading with a single explicitly free article.
+fn website_story(
+    doc: &Html,
+    segments: &HashSet<&str>,
+    url: &str,
+    selected: &str,
+    story: &str,
+) -> bool {
     let mut headings = doc
         .root_element()
         .descendants()
@@ -842,7 +892,37 @@ fn website_story(doc: &Html, segments: &HashSet<&str>) -> bool {
             }
             let segment = containing_segment(h, segments)?;
             let title = normalize(&h.text().collect::<String>());
-            (!title.is_empty() && free_article_matching(h, Some(&title))).then_some(segment)
+            if title.is_empty() {
+                return None;
+            }
+            // An explicit access declaration always takes precedence.
+            if let Some(free) = article_access(h, Some(&title)) {
+                return free.then_some(segment);
+            }
+            // Some publishers stream an entire article under generic site
+            // metadata. Verify where the server placed it before accepting it.
+            let root = doc.root_element();
+            let address = embedded::unique_meta(root, url, "og:url")?;
+            let same_path = !url.contains(['?', '#'])
+                && (address.strip_suffix('/') == Some(url)
+                    || url.strip_suffix('/') == Some(address));
+            if url.is_empty()
+                || selected != title
+                || (address != url && !same_path)
+                || embedded::conflicting_url(root, address)
+                || embedded::unique_meta(root, url, "og:title")? != title
+                || embedded::disputed_publication(root, url)
+            {
+                return None;
+            }
+            let panel = ElementRef::wrap(doc.tree.get(segment)?)?;
+            let in_main = panel.ancestors().filter_map(ElementRef::wrap).any(|n| {
+                n.value().name() == "main"
+                    || n.attr("role") == Some("main")
+                    || n.attr("slot") == Some("page-content")
+            });
+            (in_main && verified_column(panel, segments, url, story, Some(h.id())))
+                .then_some(segment)
         });
     doc.root_element()
         .descendants()
