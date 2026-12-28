@@ -3,6 +3,84 @@ use emalpha_newspaper::parse;
 const STORY: &str = "The park will reopen in the spring after the council repairs the bridge.";
 
 #[test]
+fn public_main_slot_owns_its_heading_and_paragraphs_on_a_generic_site() {
+    use emalpha_newspaper::parse_with_url;
+    let url = "https://news.example/energy/pricing";
+    let title = "Regional power exchange approves lower clearing fees";
+    let opening = "The regional power exchange voted on Wednesday to lower clearing fees by 25 percent for all members.";
+    let closing = "The reduction covers both dollar and euro contracts and starts in June with no changes to collateral.";
+    let source = format!(
+        r#"<title>{title}</title><meta property="og:url" content="{url}/">
+        <meta property="og:type" content="website"><meta property="og:title" content="{title}">
+        <link rel="canonical" href="/energy/pricing/"><body>
+        <main><!--$?--><template id="B:0"></template><!--/$--></main>
+        <div hidden id="S:0"><div><h1>{title}</h1></div>
+        <section><p>{opening}</p><p>{closing}</p></section></div>
+        <script>$RC("B:0","S:0")</script>"#
+    );
+    let check = |s: &str| parse_with_url(s, url, "en").text;
+    for valid in [
+        source.clone(),
+        source
+            .replace("<main>", "<div slot='page-content'>")
+            .replace("</main>", "</div>"),
+        source
+            .replace("<main>", "<section role='main'>")
+            .replace("</main>", "</section>"),
+    ] {
+        assert_eq!(check(&valid), format!("{opening}\n\n{closing}"));
+    }
+    for invalid in [
+        source.replace("pricing/","other/"),
+        source.replace("href=\"/energy", "href=\"/finance"),
+        source.replace("<main>", "<footer>").replace("</main>", "</footer>"),
+        source.replace("<main>", "<main aria-hidden='true'>"),
+        source.replace("<h1>", "<h1>Revised "),
+        source.replace("<h1>", "<h1><a href='/other'>").replace("</h1>","</a></h1>"),
+        source.replace("<section>", "<section class='related'>"),
+        source.replace("<section>", "<section popover>"),
+        source.replace("<section>", "<section><a href='/new-story'>Election news</a>"),
+        source.replace("<section>", "<section><header>School closure</header>"),
+        source.replace("<section>", "<section><div role='heading'><a href='/else'>Read more</a></div>"),
+        source.replace("<section>", "<section style='visibility:collapse'>"),
+        source.replace("<section>", "<section role='tabpanel' data-state='inactive'>"),
+        source.replace("<section>", "<section slot='related'>"),
+        source.replace("<section>", "<figcaption>").replace("</section>", "</figcaption>"),
+        source.replace("<div><h1>", "<article><h1>")
+            .replace("</h1></div>", "</h1></article>")
+            .replace("<section>", "<article>").replace("</section>", "</article>"),
+        source.replace("<section>", "<section><article><header>School closure</header>")
+            .replace("</section>", "</article></section>"),
+        source.replace("<section>", "<section data-story-url='/other'>"),
+        source.replace("<section>", "<section data-private='true'>"),
+        source.replace("<section>", "<section data-access='members'>"),
+        source.replace("<section>", "<section><h2><a href='/else'>Read next</a></h2>"),
+        source.replace("<p>", "<p style='visibility:hidden'>"),
+        source.replace("<body>", r#"<script type="application/ld+json">{"@type":"Article","isAccessibleForFree":false}</script><body>"#),
+        source.replace("$RC(", "$RX("),
+        source.replace("</h1>", "</h1><h1>More news</h1>"),
+    ] {
+        let text = check(&invalid);
+        assert!(text.is_empty(), "{invalid}\n{text}");
+    }
+    for suffix in ["//", "?item=1/"] {
+        let address = format!("{url}{suffix}");
+        let modified = source
+            .replace(&format!("{url}/"), &address)
+            .replace("href=\"/energy/pricing/\"", &format!("href=\"{address}\""));
+        let request = if suffix == "//" {
+            url.to_owned()
+        } else {
+            format!("{url}?item=1")
+        };
+        assert!(parse_with_url(&modified, &request, "en").text.is_empty());
+    }
+    assert!(parse_with_url(&source, "https://news.example/other", "en")
+        .text
+        .is_empty());
+}
+
+#[test]
 fn completed_stream_segment_supplies_missing_story() {
     let html = format!(
         r#"<body><!--$?--><template id="B:1"></template><div hidden id="S:2"><article><p>{STORY}</p><p hidden>Unrelated hidden text that should never be included.</p></article></div><script>$RC("B:1","S:2")</script>"#
