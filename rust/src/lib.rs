@@ -9073,8 +9073,11 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         && !*recovery_blocked
         && !access_denied(html)
     {
-        if let Some(body) = fusion_story::recover(&doc, url, &article, !*embedded_blocked) {
+        if let Some((body, publication)) =
+            fusion_story::recover(&doc, url, &article, !*embedded_blocked)
+        {
             article.text = body;
+            recovered_publication = publication.or(recovered_publication);
         }
     }
     if article.text.is_empty() && markers.next_data && !*recovery_blocked && !*embedded_blocked {
