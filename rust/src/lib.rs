@@ -6834,11 +6834,25 @@ fn select_body(
                 });
             // An article can use a single paragraph with hard line breaks.
             let multiline = site
-                && first.text.chars().nth(599).is_some()
                 && element(first.id).is_some_and(|p| {
-                    p.parent()
-                        .and_then(ElementRef::wrap)
-                        .is_some_and(|e| named(e, "text-box"))
+                    let Some(parent) = p.parent().and_then(ElementRef::wrap) else {
+                        return false;
+                    };
+                    if named(parent, "entry-content")
+                        && p.child_elements().any(|c| c.value().name() == "br")
+                    {
+                        // Count substantive lines as paragraphs even in short, dense scripts.
+                        return text_with_breaks(p)
+                            .lines()
+                            .filter(|line| {
+                                line.trim().chars().nth(29).is_some()
+                                    && line.contains(SENTENCE_ENDS)
+                            })
+                            .nth(1)
+                            .is_some();
+                    }
+                    named(parent, "text-box")
+                        && first.text.chars().nth(599).is_some()
                         && p.child_elements()
                             .filter(|c| c.value().name() == "br")
                             .nth(3)

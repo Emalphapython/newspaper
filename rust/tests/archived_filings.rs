@@ -23,3 +23,15 @@ fn archived_article_with_class_list_instead_of_css_selector() {
     assert!(text.contains(first) && text.contains(second), "{text}");
     assert!(!text.contains(unrelated));
 }
+
+#[test]
+fn standalone_pull_quotes_belong_to_the_declared_section() {
+    let page = r#"<script type="application/ld+json">{"@type":"Article","headline":"Informe","isAccessibleForFree":false,"hasPart":{"@type":"WebPageElement","cssSelector":".details"}}</script>
+    <div class="details"><p>Primera parte.</p>
+    <section class="highlight"><blockquote>“El banco no subirá los tipos”.</blockquote></section>
+    <div><h2>“La inversión aumentará”</h2></div>
+    <div><h2><a href="/other">“Otra noticia”</a></h2></div>
+    <section class="related"><blockquote>“Otro asunto”</blockquote></section>
+    <p>Segunda parte.</p></div>"#;
+    assert_eq!(archived_body(page,"Informe").unwrap(),"Primera parte.\n\n“El banco no subirá los tipos”.\n\n“La inversión aumentará”\n\nSegunda parte.");
+}

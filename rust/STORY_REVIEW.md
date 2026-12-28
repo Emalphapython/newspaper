@@ -94,6 +94,10 @@ The random order can differ between cases.
 * Noise is `clean`, `harmless` for incidental clutter or `harmful` for unrelated
   or misleading assertions. Provide one distinct exact body quote per such
   assertion in `intrusions`. Otherwise use an empty list.
+  Harmless material can exceed 25% of the output. Judge whether readers can
+  identify the story and recover its essential facts. Length differences
+  trigger inspection only. Even a short unrelated claim that changes the
+  meaning is harmful.
 * Each source or output quote must contain at least two letters or digits.
   Use distinct, non-overlapping passages with enough context to identify
   each fact. Identical A/B outputs require consistent judgments.
