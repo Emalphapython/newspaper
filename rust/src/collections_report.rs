@@ -219,7 +219,7 @@ fn selected_row(row: ElementRef, passages: &mut Vec<Passage>, url: &str) -> Opti
     Some(())
 }
 
-fn disputed_widget(n: ElementRef, url: &str) -> bool {
+pub(super) fn disputed_widget(n: ElementRef, url: &str) -> bool {
     static MASK: super::LazyLock<super::Regex> = super::LazyLock::new(|| {
         super::Regex::new(r"(?i)clip|filter|overflow|vertical-align|position|transparent|font-size\s*:\s*0(?:[a-z%!;\s]|$)").unwrap()
     });
@@ -239,7 +239,7 @@ fn section_label(n: ElementRef, text: &str) -> Option<NodeId> {
     let slug = |s: &str| super::title_key(s).replace(' ', "");
     let id = n.attr("id")?;
     let next = super::next_element(n)?;
-    (super::layout_recovery::layout_label(id)
+    (super::layout_recovery::layout_label(n, id)
         && slug(id) == slug(text)
         && n.value().attrs().count() == 1
         && n.descendent_elements()

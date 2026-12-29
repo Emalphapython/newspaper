@@ -168,6 +168,75 @@ pub(crate) fn brief_column(
 }
 
 impl super::Page<'_> {
+    // With no selected passages, a visible lead may share a layout with
+    // another story. Confirm the plain paragraph itself, never its neighbour.
+    fn isolated_lead(&self, h: ElementRef, title: &str) -> Option<String> {
+        let article = h.parent().and_then(ElementRef::wrap)?;
+        let column = crate::next_element(h)?;
+        let mut children = column.child_elements();
+        let (p, other) = (children.next()?, children.next()?);
+        let mut attrs = other.value().attrs();
+        let ("data-article-url" | "data-story-url" | "data-post-url", href) = attrs.next()? else {
+            return None;
+        };
+        let mut marks = column.value().attrs();
+        let ("class" | "id", mark) = marks.next()? else {
+            return None;
+        };
+        let plain = |n: ElementRef| {
+            n.child_elements().next().is_none() && n.value().attrs().next().is_none()
+        };
+        if attrs.next().is_some()
+            || marks.next().is_some()
+            || children.next().is_some()
+            || article.value().name() != "article"
+            || !article.child_elements().eq([h, column])
+            || !matches!(column.value().name(), "div" | "section")
+            || !matches!(other.value().name(), "div" | "section" | "article")
+            || !super::layout_label(column, mark)
+            || mark.split(['-', '_']).any(|s| {
+                !super::layout_label(column, s)
+                    && !s.eq_ignore_ascii_case("story")
+                    && !s.eq_ignore_ascii_case("layout")
+            })
+            || [h, p]
+                .iter()
+                .any(|n| !plain(*n) || n.text().flat_map(str::chars).nth(511).is_some())
+            || !super::paragraph(p)
+            || [article, column].iter().any(|n| {
+                n.children()
+                    .any(|c| c.value().as_text().is_some_and(|s| !s.trim().is_empty()))
+            })
+            || article
+                .value()
+                .attrs()
+                .any(|(k, _)| !matches!(k, "dir" | "lang"))
+            || other.traverse().nth(2048).is_some()
+            || other
+                .child_elements()
+                .any(|n| n.value().name() != "p" || !plain(n))
+        {
+            return None;
+        }
+        let request = url::Url::parse(self.url).ok()?;
+        let target = request.join(href).ok()?;
+        let line = bounded(p);
+        let root = self.doc.root_element();
+        self.plain_report(h, article, &line, Some(other))?;
+        (href.starts_with('/') || href.starts_with("https://") || href.starts_with("http://"))
+            .then_some(())?;
+        (target.origin() == request.origin()
+            && target.path().trim_end_matches('/') != request.path().trim_end_matches('/')
+            && title == bounded(h)
+            && line.ends_with(crate::SENTENCE_ENDS)
+            && !crate::public_previews::service_prompt(&line)
+            && !crate::non_story::standalone(&line)
+            && self.confirms_lead(title, &line)
+            && !root.descendent_elements().any(embedded::structured_script)
+            && self.permits_label(column))
+        .then_some(line)
+    }
+
     // One reported paragraph can lose to a longer notice directly after
     // the article. Restore the corroborated paragraph without dropping the
     // existing output. An unlabeled notice may itself be a correction.
@@ -177,6 +246,9 @@ impl super::Page<'_> {
         h: ElementRef,
         title: &str,
     ) -> Option<(String, Option<String>)> {
+        if rows.is_empty() {
+            return self.isolated_lead(h, title).map(|lead| (lead, None));
+        }
         let article = h
             .ancestors()
             .take(2)

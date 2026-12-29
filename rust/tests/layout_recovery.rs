@@ -218,6 +218,12 @@ fn a_heading_and_an_independent_article_declaration_can_identify_prose_outside_a
         text.contains("خمسين مليون") && text.contains("سبتمبر"),
         "{text}"
     );
+    // A numeric timestamp in a separate credit box is not an earlier report.
+    let dated = page.replace(
+        "<div class='photo'></div>",
+        "<div class='post-body'><div class='date'>الإثنين 28 ديسمبر 2026 | 15:34</div></div>",
+    );
+    assert_eq!(parse(&dated, "ar").text, text);
     for wrong in [
         page.replace("<h3>", "<h3>Other "),
         page.replace("content='article'", "content='website'"),
@@ -589,4 +595,31 @@ fn a_comparison_to_yesterday_does_not_make_todays_report_yesterdays_story() {
     let html=format!("<title>{title}</title><article><h1>{title}</h1><section class='related'>{current}</section></article>");
     let text = parse(&html, "en").text;
     assert!(!text.contains("29 April"), "{text}");
+}
+
+#[test]
+fn emphasis_cannot_reinstate_a_superseded_rate() {
+    let title = "Bank corrects deposit rates for June";
+    let correction = "The bank will pay only 2.5% on all six-month deposits from June 1, the bank said in its final notice.";
+    let detail = "The correction applies to all accounts opened at any branch of the bank.";
+    let old = "The bank will pay 5.2% on all six-month deposits beginning June 1, according to its announcement on Friday.";
+    for panel in [
+        format!("<p><strong>{old}</strong></p>"),
+        format!("<blockquote><p>{old}</p></blockquote>"),
+    ] {
+        for label in ["Related", "SHARE", "menu", "footer", "newsletter", "Byline"] {
+            let html = format!(
+                "<title>{title}</title><article><h1>{title}</h1><p>{correction}</p>\
+                 <div class='{label}'>{panel}</div></article>"
+            );
+            assert_eq!(parse(&html, "en").text, correction, "{label}");
+            if matches!(label, "Related" | "footer") {
+                let longer = html.replace("<div", &format!("<p>{detail}</p><div"));
+                assert_eq!(
+                    parse(&longer, "en").text,
+                    format!("{correction}\n\n{detail}")
+                );
+            }
+        }
+    }
 }
