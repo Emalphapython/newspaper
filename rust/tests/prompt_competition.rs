@@ -23,7 +23,10 @@ fn an_ad_label_can_enclose_the_story_instead_of_a_single_ad() {
         let html = page(class, &format!("<h2>{LEAD}</h2>"));
         let text = parse(&html, "en").text;
         assert!(text.contains(DETAIL) && text.contains(END), "{text}");
-        assert!(!text.contains(OFFER), "{text}");
+        assert_eq!(text, parse(&html.replace("ad-slot", "box"), "en").text);
+        let slot = html.replace("class=\"ad-slot\"", "class=\"ad-slot\" data-ad-slot=\"4\"");
+        let clean = parse(&slot, "en").text;
+        assert!(clean.contains(DETAIL) && clean.contains(END) && !clean.contains(OFFER));
     }
 }
 
@@ -39,13 +42,22 @@ fn deeply_nested_copy_wins_over_the_donation_box() {
 #[test]
 fn matching_words_alone_do_not_make_an_ad_a_story() {
     let base = page("ads", &format!("<p>{LEAD}</p>"));
+    for partial in [
+        base.replace("<p>The cooperative", "<p hidden>The cooperative"),
+        base.replace(
+            &format!("<p>{LEAD}</p>"),
+            &format!("<template><p>{LEAD}</p></template>"),
+        ),
+    ] {
+        let text = parse(&partial, "en").text;
+        assert!(!text.contains(LEAD) && text.contains(DETAIL) && text.contains(END));
+    }
+    let stale = base.replacen(LEAD, "A different report about industrial machinery.", 1);
+    assert_eq!(parse(&stale, "en").text, parse(&base, "en").text);
     for other in [
         base.replace("class=\"ads\"", "class=\"promo-ads\""),
         base.replace("<article>", "<article class='related'>"),
         base.replace("<article>", "<article data-access='paid'>"),
-        base.replace("<p>The cooperative", "<p hidden>The cooperative"),
-        base.replace(&format!("<p>{LEAD}</p>"), &format!("<template><p>{LEAD}</p></template>")),
-        base.replacen(LEAD, "A different report about industrial machinery.", 1),
         base.replace("class=\"ads\"", "class=\"ads promo\""),
         base.replace("class=\"ads\"", "class=\"ads\" data-ad-slot=\"4\""),
         base.replace("class=\"ads\"", "class=\"ads\" hidden"),

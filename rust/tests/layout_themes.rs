@@ -39,3 +39,22 @@ fn article_section_uses_breaks_instead_of_paragraphs() {
         assert_eq!(parse(&bad, "en").text, "");
     }
 }
+
+#[test]
+fn line_breaks_in_an_editorial_column_preserve_reporting() {
+    let facts = [
+        "海晴市交通局今天宣布，兩條新的電動公車路線將於五月一日開始營運，連接火車站、圖書館、海濱公園與工業區。",
+        "市議會經過三次公開討論後通過首年度營運預算，市府將從公共交通基金撥出四千二百萬元購買十二輛低地板電動公車。",
+        "第一條路線從中央車站出發，沿晨光大道經過舊城區和兩所學校，最後抵達科學園區，單程時間預計為三十七分鐘。",
+    ];
+    let page=format!("<article><h1>海晴市增設兩條電動公車路線</h1><div class='entry-content-wrap social-after-content'><div class='entry-content'><p>{}</p></div></div></article>", facts.join("<br>"));
+    assert_eq!(parse(&page, "zh").text, facts.join("\n\n"));
+    for bad in [
+        page.replace("<article>", "<article hidden>"),
+        page.replace("entry-content-wrap ", ""),
+        page.replace("<article>", "<article class='related'>"),
+        page.replace("<br>", " "),
+    ] {
+        assert!(!parse(&bad, "zh").text.contains(facts[0]));
+    }
+}

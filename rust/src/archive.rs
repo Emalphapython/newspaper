@@ -158,7 +158,7 @@ fn section(container: ElementRef) -> Option<String> {
     {
         let direct = p.parent().is_some_and(|n| n.id() == container.id());
         let preview = p.value().name() == "p" && in_preview(p, container);
-        if !(direct || preview)
+        if !(direct || preview || pull_quote(p, container))
             || p.descendants().filter_map(ElementRef::wrap).any(|e| {
                 matches!(
                     e.value().name(),
@@ -175,6 +175,31 @@ fn section(container: ElementRef) -> Option<String> {
         }
     }
     (paragraphs >= 2).then(|| lines.join("\n\n"))
+}
+
+// A single editorial quote may be wrapped for styling. It cannot establish
+// article identity or replace either of the two required prose paragraphs.
+fn pull_quote(p: ElementRef, container: ElementRef) -> bool {
+    if !matches!(p.value().name(), "blockquote" | "h2" | "h3") {
+        return false;
+    }
+    let Some(wrapper) = p.parent().and_then(ElementRef::wrap) else {
+        return false;
+    };
+    if !matches!(wrapper.value().name(), "div" | "section")
+        || wrapper.parent().is_none_or(|n| n.id() != container.id())
+        || wrapper.child_elements().nth(1).is_some()
+        || [wrapper, p]
+            .into_iter()
+            .any(|e| super::hidden(e, true, &Default::default(), false, false))
+        || p.descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|e| e.value().name() == "a")
+    {
+        return false;
+    }
+    let text = normalize(&p.text().collect::<String>());
+    p.value().name() == "blockquote" || text.starts_with(['“', '«', '"', '「', '‘'])
 }
 
 // Only accept the preview wrapper within this exact declared section.

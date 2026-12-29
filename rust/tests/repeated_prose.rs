@@ -21,9 +21,17 @@ fn repeated_media_wrappers_in_one_story() {
 fn ad_setting_on_visible_prose() {
     let html=format!("<div class=nd-detail><div class='edittor-content ads-block-content'><p>{A}</p><p>{B}</p></div></div>");
     assert_eq!(parse(&html, "en").text, format!("{A}\n\n{B}"));
-    assert!(parse(&html.replace("nd-detail", "other"), "en")
-        .text
-        .is_empty());
+    let other = html.replace("nd-detail", "other");
+    assert_eq!(parse(&other, "en").text, format!("{A}\n\n{B}"));
+    assert!(parse(
+        &other.replace(
+            "class='edittor-content",
+            "data-ad-slot='top' class='edittor-content"
+        ),
+        "en"
+    )
+    .text
+    .is_empty());
 }
 #[test]
 fn long_line_break_body_outscores_short_headlines() {

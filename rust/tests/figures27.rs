@@ -13,9 +13,14 @@ fn restores_complete_labelled_list() {
             .count(),
         1
     );
-    assert!(!parse(&page.replace("<ul>", "<ul class='ad'>"), "en")
-        .text
-        .contains("North:"));
+    let labeled = page.replace("<ul>", "<ul class='ad'>");
+    assert_eq!(parse(&labeled, "en").text, parse(&page, "en").text);
+    assert!(!parse(
+        &labeled.replace("class='ad'", "class='ad' data-ad-slot='list'"),
+        "en"
+    )
+    .text
+    .contains("North:"));
 }
 #[test]
 fn restores_table_footnote() {
@@ -54,7 +59,7 @@ fn restores_linked_sentence_before_selected_caption() {
 #[test]
 fn restricted_table_note_does_not_override_story() {
     for marker in [
-        "class='ad'",
+        "class='ad' data-ad-slot='table'",
         "hidden",
         "data-access='premium'",
         "class='sponsored'",

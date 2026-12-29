@@ -74,6 +74,7 @@ pub(super) fn restore(
     headings: &[ElementRef],
     summaries: &[ElementRef],
     desc: Option<&str>,
+    title: &str,
     text: &mut String,
     segments: &HashSet<&str>,
 ) {
@@ -160,7 +161,11 @@ pub(super) fn restore(
                         && p.value().name() == "p"
                         && (in_header || named(p, "subtitle") || named(p, "chapo-article")))
                         || (p.value().name() == "div"
-                            && matches!(p.attr("class"), Some("desc" | "kopf"))))
+                            && (matches!(p.attr("class"), Some("desc" | "kopf"))
+                                || idx == 0
+                                    && p.value()
+                                        .classes()
+                                        .any(|s| s.rsplit(['-', '_']).next() == Some("subtitle")))))
                     .then_some(p)
                 });
             let candidate = candidate.or_else(|| {
@@ -191,7 +196,28 @@ pub(super) fn restore(
                 return;
             };
             prose(p, segments).filter(|s| {
-                let confirmed = if named(p, "chapo-article") {
+                // The publisher may use a shorter search snippet than the
+                // visible deck. Require an explicit subtitle directly after
+                // the unique headline, with the body in the same story.
+                let confirmed = if in_header
+                    && named(p, "article-subtitle")
+                    && !desc.is_some_and(|d| *s == normalize(d))
+                {
+                    let mut stories = scope
+                        .descendent_elements()
+                        .filter(|n| n.value().name() == "article");
+                    let related = stories.next().is_some_and(|a| {
+                        a.attr("data-article-id").is_some() || stories.next().is_some()
+                    });
+                    next_element(*h) == Some(p)
+                        && !related
+                        && !title.is_empty()
+                        && super::title_key(&visible_heading(*h, segments))
+                            == super::title_key(title)
+                        && ![p, *h, parent, scope]
+                            .into_iter()
+                            .any(|node| super::embedded::conflicting_attributes(node, ""))
+                } else if named(p, "chapo-article") {
                     scope.child_elements().any(|q| {
                         q.id() != p.id()
                             && named(q, "chapo-article")

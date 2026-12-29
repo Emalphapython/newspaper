@@ -18,7 +18,14 @@ fn section_summary_confirms_the_report() {
 fn article_topic_is_not_a_subscription_form() {
     let html=format!("<title>{TITLE}</title><meta property='og:title' content='{TITLE}'><meta property='og:description' content='{TITLE}: Annual report for fiscal year 2026'><p>The company provides news about regional markets.</p><div class='type-post status-publish hentry tag-july-newsletter-edition'><h1>{TITLE}: Annual report</h1><div class='span8'><div class='entry-content'><h2 class='wp-block-heading'>Regional growth</h2><p class='wp-block-paragraph'>{INTRO}</p><p class='wp-block-paragraph'>{NEXT}</p><p class='wp-block-paragraph'>{NEXT}</p></div></div></div>");
     assert!(parse(&html, "en").text.contains(INTRO));
-    for token in ["newsletter", "share", "related", "promo", "ad"] {
+    let label = html.replace("type-post", "type-post ad");
+    assert_eq!(parse(&label, "en").text, parse(&html, "en").text);
+    let slot = label.replace(
+        "<div class='type-post",
+        "<div data-ad-slot='placement' class='type-post",
+    );
+    assert!(!parse(&slot, "en").text.contains(INTRO));
+    for token in ["newsletter", "share", "related", "promo"] {
         let widget = html.replace("type-post", &format!("type-post {token}"));
         assert!(!parse(&widget, "en").text.contains(INTRO), "{token}");
     }

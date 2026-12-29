@@ -14,10 +14,15 @@ fn inline_numeric_cards_require_public_unlinked_facts() {
     </div></div>"#;
     let text = parse(html, "en").text;
     assert!(text.contains("across the city.\n\nResidents 36,500 Measured in the census.\n\nDistricts 6 Including Grussaí and Pipeiras.\n\nThe city"),"{text}");
+    let labeled = html.replace("city-card", "city-card advertisement");
+    assert_eq!(parse(&labeled, "en").text, text);
     for bad in [
         html.replace("<span>6</span>", "<a href='/'>6</a>"),
         html.replace("aria-label", "hidden aria-label"),
-        html.replace("city-card", "city-card advertisement"),
+        labeled.replace(
+            "<div class=\"city-card",
+            "<div data-ad-slot='local' class=\"city-card",
+        ),
         html.replace("<span>6", "<span aria-hidden='true'>6"),
     ] {
         assert!(!parse(&bad, "en").text.contains("Pipeiras"));

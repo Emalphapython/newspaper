@@ -1,4 +1,34 @@
 use emalpha_newspaper::parse;
+
+#[test]
+fn color_utilities_do_not_restrict_a_declared_free_stream() {
+    let url = "https://news.example.org/council";
+    let page = format!(
+        r#"<script type="application/ld+json">{{"@graph":[{{"@type":"NewsArticle","isAccessibleForFree":true,"url":"{url}","headline":"Council votes on land sale"}}]}}</script>
+        <body><span class="bg-premium-soft text-premium">Subscription offers</span>
+        <p class="border-premium"><a href="/subscribe" class="text-premium">Join us</a></p>
+        <!--$?--><template id="B:0"></template><!--/$-->
+        <div hidden id="S:0"><article><h1>Council votes on land sale</h1><p>{STORY}</p></article></div>
+        <script>$RC("B:0","S:0")</script>"#
+    );
+    let extract = |s: &str| emalpha_newspaper::parse_with_url(s, url, "en").text;
+    assert_eq!(extract(&page.replace("premium", "accent")), STORY);
+    assert_eq!(extract(&page), STORY);
+    for changed in [
+        page.replace(":true", ":false"),
+        page.replace(":true", ":true,\"isPrivate\":true"),
+        page.replace("isAccessibleForFree", "unknown"),
+        page.replace(url, "https://news.example.org/other"),
+        page.replace("<h1>Council", "<h1>Mayor"),
+        page.replace("bg-premium-soft", "bg-premium-soft premium"),
+        page.replace("<article>", "<article class='premium-story'>"),
+        page.replace("<article>", "<article data-access='premium'>"),
+        page.replace("<article>", "<article class='paywall'>"),
+        page.replace("id=\"S:0\"", "id=\"S:9\""),
+    ] {
+        assert_eq!(extract(&changed), "", "{changed}");
+    }
+}
 const STORY:&str="The council voted to sell the land for 1.5 million dollars after a lengthy meeting on Monday night. The proceeds will be used for much needed public housing.";
 
 #[test]

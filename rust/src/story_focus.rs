@@ -19,6 +19,14 @@ pub(super) fn linked_neighbor(
     if here == there || here.parent() != there.parent() {
         return None;
     }
+    // Withheld paragraphs are deliberately absent from rows. They still
+    // prevent proving that the selected article is a complete replacement.
+    if element(owner)?
+        .descendent_elements()
+        .any(|n| visibility_attrs(n).withheld)
+    {
+        return None;
+    }
     // A marked continuation or another explicitly identified body takes
     // precedence over clues from the section heading.
     if std::iter::once(winner)
@@ -198,15 +206,8 @@ pub(super) fn page_article<'a>(
     if matches.next().is_some() {
         return None;
     }
-    // Canonical permalinks can add a path slash. Never trim a query value.
     let declared = open_graph(root, "og:url");
-    let address = declared
-        .filter(|og| {
-            !url.is_empty()
-                && !url.contains(['?', '#'])
-                && (og.strip_suffix('/') == Some(url) || url.strip_suffix('/') == Some(*og))
-        })
-        .unwrap_or(url);
+    let address = embedded::permalink(url, declared);
     let page = std::cell::LazyCell::new(|| url::Url::parse(address).ok());
     let points_here = |a| {
         page.as_ref()
@@ -1256,19 +1257,19 @@ fn streamed(root: ElementRef, title: &str, description: &str) -> Option<String> 
             wire.push_str(&serde_json::from_str::<String>(raw).ok()?);
         }
     }
-    let heading = format!("\"n_head\":{}", serde_json::to_string(title).ok()?);
-    let item = wire.split_once(&heading)?.1.split('}').next()?;
-    let key = item.split_once("\"n_details\":\"$")?.1.split('"').next()?;
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // Only the minimal two-record format is anonymous. Richer records must
+    // pass flight_article's route and publication checks, with no second try
+    // based on a substring of a rejected record.
+    let (key, encoded) = wire.split_once(":T")?;
+    let (size, bytes) = encoded.split_once(',')?;
+    let (raw, rest) = bytes.split_at_checked(usize::from_str_radix(size, 16).ok()?)?;
+    let (id, row) = rest.split_once(':')?;
+    let valid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid(key) || !valid(id) || id == key || raw.contains('<') || !raw.starts_with("&lt;p") {
         return None;
     }
-    let prefix = format!("{key}:T");
-    let encoded = wire.lines().find_map(|line| line.strip_prefix(&prefix))?;
-    let (size, _) = encoded.split_once(',')?;
-    let length = usize::from_str_radix(size, 16).ok()?;
-    let start = wire.find(&format!("{prefix}{size},"))? + prefix.len() + size.len() + 1;
-    let raw = wire.get(start..)?.get(..length)?;
-    if raw.contains('<') || !raw.starts_with("&lt;p") {
+    let record: serde_json::Value = serde_json::from_str(row).ok()?;
+    if record != serde_json::json!({"newsData":{"n_head":title,"n_details":format!("${key}")}}) {
         return None;
     }
     let decoded = Html::parse_fragment(raw)
@@ -1712,6 +1713,94 @@ fn linked_destination(request: &url::Url, link: ElementRef) -> Option<url::Url> 
     let to = request.join(href).ok()?;
     (to.origin() == request.origin() && to.username().is_empty() && to.password().is_none())
         .then_some(to)
+}
+
+// A permalink can serve the site's front page. Confirm the mismatch
+// independently in both the canonical URL and the Open Graph metadata.
+fn homepage_request(root: ElementRef, url: &str, title: &str) -> Option<url::Url> {
+    let head = root.child_elements().find(|e| e.value().name() == "head")?;
+    let meta = |key| embedded::unique_meta(head, url, key);
+    if meta("og:type")? != "website" || meta("og:site_name")? != title || meta("og:title")? != title
+    {
+        return None;
+    }
+    let home = url::Url::parse(meta("og:url")?).ok()?;
+    let request = url::Url::parse(url).ok()?;
+    let mut canonical = head
+        .child_elements()
+        .filter(|e| e.value().name() == "link" && e.attr("rel") == Some("canonical"));
+    (home.path() == "/"
+        && home.query().is_none()
+        && home.fragment().is_none()
+        && !story_path(&request).is_empty()
+        && request.join(canonical.next()?.attr("href")?).ok()? == home
+        && canonical.next().is_none())
+    .then_some(request)
+}
+
+// A slide caption can outscore all the links. Require the entire result
+// to be the label of a card for another story and preserve actual prose.
+pub(super) fn homepage_card(doc: &Html, url: &str, article: &Article) -> bool {
+    let body = article.text.as_str();
+    if body.is_empty() || body.contains('\n') || url.is_empty() || article.title.is_empty() {
+        return false;
+    }
+    let root = doc.root_element();
+    let title = article.title.as_str();
+    let Some(request) = homepage_request(root, url, title) else {
+        return false;
+    };
+    let mut masthead = false;
+    let mut card = false;
+    let mut headlines = HashSet::new();
+    for e in root.descendent_elements() {
+        let tag = e.value().name();
+        if matches!(tag, "article" | "base") || article_body(e) || named(e, "article-body") {
+            return false;
+        }
+        match tag {
+            "h1" | "title" => {
+                if normalize(&e.text().collect::<String>()) != title {
+                    return false;
+                }
+                masthead |= tag == "h1";
+            }
+            "p" if normalize(&e.text().collect::<String>()).contains(body) => return false,
+            "h2" | "h3" if headlines.len() < 2 => {
+                if let Some(href) = e
+                    .child_elements()
+                    .find(|n| n.value().name() == "a")
+                    .and_then(|a| a.attr("href"))
+                {
+                    headlines.insert(href);
+                }
+            }
+            "a" if std::iter::once(e).chain(e.child_elements()).any(|n| {
+                (n.attr("title") == Some(body) || n.attr("alt") == Some(body)) && !hidden_control(n)
+            }) =>
+            {
+                if std::iter::once(e)
+                    .chain(e.ancestors().filter_map(ElementRef::wrap))
+                    .any(|n| {
+                        matches!(n.value().name(), "template" | "noscript") || hidden_control(n)
+                    })
+                {
+                    continue;
+                }
+                let Some(to) = linked_destination(&request, e) else {
+                    return false;
+                };
+                if story_path(&to).is_empty()
+                    || story_path(&to).rsplit('/').next() == story_path(&request).rsplit('/').next()
+                {
+                    return false;
+                }
+                card = true;
+            }
+            _ => {}
+        }
+    }
+    card && masthead && headlines.len() >= 2
 }
 
 // Some permalinks serve a section template. Confirm the selected text

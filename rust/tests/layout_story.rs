@@ -15,9 +15,21 @@ fn article_layouts_with_ad_columns() {
         for condition in ["hidden","aria-hidden=true","id=promo","id=related","id=paywall","style='display:none'"] {
             assert_eq!(parse(&page.replace("<div class=", &format!("<div {condition} class=")), "en").text,"");
         }
-        assert_eq!(parse(&shell.replace("PROSE",&format!("<p>{first}</p>")), "en").text,"");
+        assert_eq!(parse(&shell.replace("PROSE",&format!("<p>{first}</p>")), "en").text,first);
     }
-    for class in ["ad", "sidebar", "ad-slot", "promo-sm-ad", "related-sm-ad"] {
+    for class in ["ad", "ad-slot"] {
+        let page = format!(
+            "<div class='{class}'><h1>Offer</h1><div class='main-content'>{prose}</div></div>"
+        );
+        assert_eq!(parse(&page, "en").text, format!("{first}\n\n{last}"));
+        assert!(parse(
+            &page.replacen("<div ", "<div data-ad-slot='rail' ", 1),
+            "en"
+        )
+        .text
+        .is_empty());
+    }
+    for class in ["sidebar", "promo-sm-ad", "related-sm-ad"] {
         assert_eq!(parse(&format!("<div class='{class}'><h1>Offer</h1><div class='main-content'>{prose}</div></div>"),"en").text,"");
     }
 }

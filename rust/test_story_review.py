@@ -501,7 +501,9 @@ class Review(unittest.TestCase):
 
     def test_harmless_noise_and_wrong_story(self):
         pairs = [pair(1), pair(2), pair(3)]
-        pairs[0]["rust"]["text"] = f"{LEAD} {DETAIL} Photo credit"
+        clutter = "Photo credit, reproduction notice and publication details. " * 3
+        pairs[0]["rust"]["text"] = f"{LEAD} {DETAIL} {clutter}"
+        self.assertGreater(len(clutter) / len(pairs[0]["rust"]["text"]), 0.25)
         pairs[1]["rust"]["text"] = EXTRA
         pairs[2].update(status="empty", rust=dict(engine="trial", text=""))
         self.blind(self.labels(pairs))

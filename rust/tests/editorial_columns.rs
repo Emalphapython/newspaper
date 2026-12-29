@@ -24,8 +24,10 @@ fn main_inside_page_ad_wrapper() {
     for attr in ["id='ad-cover-content'", "class='ads_parent'"] {
         let page=format!("<div {attr}><div class='ad'><p>{AD}</p></div><div><main><h1>Visitor levy changes</h1><article><p>{FIRST}</p><p>{LAST}</p></article></main></div></div>");
         assert_eq!(parse(&page, "en").text, format!("{FIRST}\n\n{LAST}"));
+        let alternate = page.replace("main>", "section>");
+        assert_eq!(parse(&alternate, "en").text, format!("{FIRST}\n\n{LAST}"));
         for bad in [
-            page.replace("main>", "section>"),
+            page.replacen("<div ", "<div data-ad-slot='header' ", 1),
             page.replace("<main>", "<main hidden>"),
             page.replace("<main>", "<main class='paywall'>"),
         ] {

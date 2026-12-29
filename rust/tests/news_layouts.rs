@@ -16,11 +16,29 @@ fn numeric_social_taxonomy_on_a_published_post() {
 #[test]
 fn wallpaper_surrounds_the_main_article() {
     let page = format!("<main><div class='ad-wallpaper-surface'><section><article><p>{STORY}</p><div class='ad'><p>{STORY}</p></div></article></section></div></main>");
-    assert_eq!(parse(&page, "en").text, STORY);
-    for slot in ["ad-wallpaper", "ad-wallpaper-surface promo"] {
+    let slot = page.replace("class='ad'", "class='ad' data-ad-slot='inline'");
+    assert_eq!(parse(&slot, "en").text, STORY);
+    for layout in [
+        page.clone(),
+        page.replace("ad-wallpaper-surface", "ad-wallpaper"),
+        page.replace("main", "div"),
+    ] {
+        let visible = parse(&layout, "en").text;
+        assert!(visible.starts_with(STORY));
+        assert_eq!(
+            visible,
+            parse(&layout.replace("class='ad'", "class='box'"), "en").text
+        );
+    }
+    for slot in ["ad-wallpaper related", "ad-wallpaper-surface promo"] {
         assert!(parse(&page.replace("ad-wallpaper-surface", slot), "en")
             .text
             .is_empty());
     }
-    assert!(parse(&page.replace("main", "div"), "en").text.is_empty());
+    assert!(parse(
+        &page.replacen("<div ", "<div data-ad-slot='rail' ", 1),
+        "en"
+    )
+    .text
+    .is_empty());
 }

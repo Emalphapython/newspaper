@@ -60,7 +60,11 @@ fn repeated_prose_cannot_authorize_sidebar_or_advertising_data() {
         format!("<figure><figcaption>{INTRO}</figcaption><table><tr><th>Year</th></tr><tr><td>456.78</td></tr></table></figure>"),
         format!("<p>{INTRO}</p><div><div>Speed 456.78</div><div>Quality 8.8</div></div><p class='table-caption'>Source: National Bank monthly statistics.</p>"),
     ] {
-        for (open,close) in [("aside","aside"), ("div class='ad'","div"), ("div class='comments'","div"),
+        let labeled = extract(&format!("<div class='ad'>{block}</div>"));
+        assert!(labeled.contains(INTRO) && labeled.contains(END));
+        assert_eq!(labeled, extract(&format!("<div>{block}</div>")));
+        assert_eq!(labeled.contains("456.78"), block.starts_with("<figure>"));
+        for (open,close) in [("aside","aside"), ("div class='ad' data-ad-slot='chart'","div"), ("div data-ad-slot='chart'","div"), ("div class='comments'","div"),
             ("div class='article-sidebar'","div"), ("div role='complementary'","div"),
             ("div class='sponsored-content'","div")] {
             let body = extract(&format!("<{open}>{block}</{close}>"));

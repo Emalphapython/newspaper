@@ -186,7 +186,7 @@ pub(super) fn extract(
     if NUMERIC.is_match(html) {
         return None;
     }
-    let access = stream_access(doc, html);
+    let access = stream_access(doc, html, url);
     if matches!(access, StreamAccess::Restricted) {
         return public_panels(doc, html, url, previous);
     }
@@ -630,7 +630,7 @@ enum StreamAccess {
     Restricted,
 }
 
-fn stream_access(doc: &Html, html: &str) -> StreamAccess {
+fn stream_access(doc: &Html, html: &str, url: &str) -> StreamAccess {
     if !RESTRICTED.is_match(html) {
         return StreamAccess::Open;
     }
@@ -644,17 +644,45 @@ fn stream_access(doc: &Html, html: &str) -> StreamAccess {
         return StreamAccess::Restricted;
     }
     let mut access = StreamAccess::Open;
-    for e in doc
-        .root_element()
-        .descendent_elements()
-        .filter(|e| premium_attribute(*e))
-    {
+    // A badge or link may use a subscription color on every page. Only
+    // discount color utilities when the publisher identifies this exact
+    // story as free. Other tokens and access attributes still veto it.
+    let free_story = std::cell::LazyCell::new(|| {
+        let mut headings = doc
+            .root_element()
+            .descendent_elements()
+            .filter(|n| n.value().name() == "h1");
+        let Some(heading) = headings.next() else {
+            return false;
+        };
+        let title = normalize(&heading.text().collect::<String>());
+        !url.is_empty()
+            && !title.is_empty()
+            && headings.next().is_none()
+            && super::article_declaration(heading, |item| {
+                item["isAccessibleForFree"] == true
+                    && item["url"] == url
+                    && item["headline"] == title
+                    && !embedded::unpublished_or_restricted(item)
+                    && item.get("hasPart").is_none()
+            }) == Some(true)
+    });
+    for e in doc.root_element().descendent_elements().filter(|e| {
+        premium_flag(*e, |class| {
+            matches!(e.value().name(), "a" | "p" | "span")
+                && matches!(
+                    class,
+                    "bg-premium" | "bg-premium-soft" | "text-premium" | "border-premium"
+                )
+                && *free_story
+        })
+    }) {
         if e.value().name() != "div"
             || !e
                 .value()
                 .classes()
                 .any(|s| matches!(s, "ad" | "ad-slot" | "ad-container"))
-            || premium_flag(e, true)
+            || premium_flag(e, |class| class == "no-premium")
             || e.descendent_elements()
                 .any(|n| matches!(n.value().name(), "p" | "article" | "template"))
         {
@@ -764,10 +792,10 @@ fn verified_column(
 }
 
 fn premium_attribute(e: ElementRef) -> bool {
-    premium_flag(e, false)
+    premium_flag(e, |_| false)
 }
 
-fn premium_flag(e: ElementRef, ignore_inventory: bool) -> bool {
+fn premium_flag(e: ElementRef, decoration: impl Fn(&str) -> bool) -> bool {
     e.value().attrs().any(|(k, v)| {
         if k == "class" {
             // An ad slot's inventory label says nothing about access to
@@ -776,7 +804,7 @@ fn premium_flag(e: ElementRef, ignore_inventory: bool) -> bool {
             return v.split_ascii_whitespace().any(|class| {
                 class.to_ascii_lowercase().contains("premium")
                     && !(link && matches!(class, "bg-premium" | "hover:bg-premium-30"))
-                    && !(ignore_inventory && class == "no-premium")
+                    && !decoration(class)
             });
         }
         k.to_ascii_lowercase().contains("premium")

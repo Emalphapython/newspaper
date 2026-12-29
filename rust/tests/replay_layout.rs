@@ -9,12 +9,25 @@ fn ad_and_social_columns_still_require_a_real_story() {
         format!("<article><section class='d-the-article__main d-main-social-container d-main-social-container--alt d-main-social-container--grayscale'><div class='js-content-single-text'>{body}</div></section></article>"),
     ] {
         let page = format!(r#"<script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":"True"}}</script><p>Updated today.</p>{page}"#).replace("True",if page.contains("floating-ad-container") {"True"} else {"true"});
-        assert_eq!(parse(&page, "en").text, format!("{first}\n\n{last}"));
-        for excluded in [
+        let visible=parse(&page,"en").text;
+        assert!(visible.starts_with(first)&&visible.ends_with(last));
+        let slot=page.replace("class='ad'","class='ad' data-ad-slot='inline'");
+        assert_eq!(parse(&slot, "en").text, format!("{first}\n\n{last}"));
+        for variant in [
             page.replace("post-content", "other").replace("js-content-single-text", "other"),
+            page.replace(last, "Short."),
+        ] {
+            let text=parse(&variant,"en").text;
+            if page.contains("floating-ad-container") {
+                assert!(text.starts_with(first));
+                assert_eq!(text,parse(&variant.replace("floating-ad-container","column"),"en").text);
+            } else {
+                assert!(!text.contains(first));
+            }
+        }
+        for excluded in [
             page.replace("<article>", "<article class='premium'>"),
             page.replace("True","False").replace("true","false"),
-            page.replace(last, "Short."),
             page.replace("<article>", "<article hidden>"),
         ] {
             assert!(!parse(&excluded, "en").text.contains(first),"{excluded}");

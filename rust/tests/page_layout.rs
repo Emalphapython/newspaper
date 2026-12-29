@@ -12,7 +12,14 @@ fn gate_layout_encloses_the_primary_story() {
         ("video-detail-breadcrumb", "main"),
     ] {
         let page = format!("<div class='{layout}'><{region}><h1>橋の完成</h1><p>{STORY}</p><div class='ad'><p>広告が表示されています。</p></div></{region}></div>");
-        assert_eq!(parse(&page, "ja").text, STORY, "{layout}");
+        let text = parse(&page, "ja").text;
+        assert!(text.starts_with(STORY));
+        assert_eq!(
+            text,
+            parse(&page.replace("class='ad'", "class='box'"), "ja").text
+        );
+        let slot = page.replace("class='ad'", "class='ad' data-ad-slot='inline'");
+        assert_eq!(parse(&slot, "ja").text, STORY, "{layout}");
     }
 }
 
@@ -20,7 +27,11 @@ fn gate_layout_encloses_the_primary_story() {
 fn ad_position_class_can_coexist_with_an_article_body() {
     for token in ["ad_pc_article_body", "--ad-article"] {
         let page = format!("<article><div class='article-body {token}'><p>{STORY}</p><div class='m-ad-box'><p>これは広告です。</p></div></div></article>");
-        assert_eq!(parse(&page, "ja").text, STORY);
+        let text = parse(&page, "ja").text;
+        assert!(text.starts_with(STORY));
+        assert_eq!(text, parse(&page.replace("m-ad-box", "box"), "ja").text);
+        let slot = page.replace("class='m-ad-box'", "class='m-ad-box' data-ad-slot='inline'");
+        assert_eq!(parse(&slot, "ja").text, STORY);
     }
 }
 
@@ -34,8 +45,15 @@ fn layout_markers_alone_do_not_admit_ads_or_hidden_content() {
         "ad_pc_article_body",
         "--ad-article",
     ] {
+        let label = format!("<div class='{layout}'><p>{STORY}</p></div>");
+        let expected = if layout.contains("breadcrumb") {
+            ""
+        } else {
+            STORY
+        };
+        assert_eq!(parse(&label, "ja").text, expected, "{layout}");
         for page in [
-            format!("<div class='{layout}'><p>{STORY}</p></div>"),
+            format!("<div class='{layout}' data-ad-slot='inline'><p>{STORY}</p></div>"),
             format!(
                 "<div class='{layout} promo'><main><h1>橋の完成</h1><p>{STORY}</p></main></div>"
             ),
