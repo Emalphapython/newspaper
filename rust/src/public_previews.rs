@@ -191,6 +191,122 @@ pub(super) fn ad_column(doc: &Html, url: &str, article: &super::Article) -> Opti
     .then(|| paragraphs.join("\n\n"))
 }
 
+// When a page splits the headline and the public body across articles,
+// confirm both visible blocks independently. Never take text from JSON.
+pub(super) fn paired_intro(doc: &Html, url: &str, selected: &str) -> Option<String> {
+    use super::{embedded, owner_layout};
+    fn path(n: ElementRef<'_>) -> impl Iterator<Item = ElementRef<'_>> {
+        std::iter::once(n).chain(n.ancestors().filter_map(ElementRef::wrap))
+    }
+    let root = doc.root_element();
+    let elements = |tag| {
+        root.descendent_elements()
+            .filter(move |n| n.value().name() == tag)
+    };
+    let mut articles = elements("article");
+    let intro = articles.next()?;
+    let body = articles.next()?;
+    let mut headings = elements("h1");
+    let h = headings.next()?;
+    let mut lines = intro
+        .descendent_elements()
+        .filter(|n| n.value().name() == "p");
+    let p = lines.next()?;
+    let main = elements("main").next()?;
+    let first = selected.split("\n\n").next()?;
+    let anchor = body
+        .child_elements()
+        .find(|n| n.text().any(|s| !s.trim().is_empty()))?;
+    let text = normalize(&p.text().collect::<String>());
+    if articles.next().is_some()
+        || headings.next().is_some()
+        || lines.next().is_some()
+        || !consecutive(intro, h, p)
+        || !path(intro).any(|n| n == main)
+        || !path(body).any(|n| n == main)
+        || path(body).any(|n| n == intro)
+        || !matches!(anchor.value().name(), "p" | "div")
+        || [p, h, anchor]
+            .iter()
+            .any(|n| n.child_elements().next().is_some())
+        || first.chars().nth(49).is_none()
+        || normalize(&anchor.text().collect::<String>()) != first
+        || !distinct_detail(&text, selected)
+        || text.contains(first)
+        || embedded::unique_meta(root, url, "og:description")? != text
+        || embedded::unique_meta(root, url, "og:url")? != url
+        || embedded::conflicting_url(root, url)
+        || elements("script")
+            .filter(|n| embedded::structured_script(*n))
+            .nth(1)
+            .is_some()
+    {
+        return None;
+    }
+    let site = url::Url::parse(url).ok()?.origin().ascii_serialization();
+    let closed = closed_parts(h, url, |item| {
+        let mut state = item.clone();
+        let Some(fields) = state.as_object_mut() else {
+            return false;
+        };
+        fields.remove("hasPart");
+        fields.remove("isAccessibleForFree");
+        item["description"] == text
+            && item.get("canonicalUrl").is_none_or(|v| v == url)
+            && item.get("@id").is_none_or(|v| {
+                v.as_str().is_some_and(|id| {
+                    id.split('#').next() == Some(url) || id.starts_with(&format!("{site}/#"))
+                })
+            })
+            && item["articleBody"]
+                .as_str()
+                .and_then(|body| body.strip_prefix(first))
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+            && !embedded::disputed_state(&state)
+    })?;
+    if !body.descendent_elements().any(&closed) {
+        return None;
+    }
+    // Only the title is used for identity. Its styling can label the
+    // subscription without enclosing either of the two public paragraphs.
+    if path(h).take_while(|n| *n != intro).any(|n| {
+        closed(n)
+            || super::unrelated_detail(n)
+            || embedded::conflicting_attributes(n, url)
+            || n.attr("data-visible")
+                .is_some_and(|v| !matches!(v, "true" | "1"))
+            || hidden(n, true, &HashSet::new(), false, false)
+    }) {
+        return None;
+    }
+    for n in path(p).chain(path(anchor)) {
+        if closed(n)
+            || owner_layout::disputed_report(n, url)
+            || inactive_control(n)
+            || ["role", "itemtype", "data-post-url"]
+                .iter()
+                .any(|k| n.attr(k).is_some())
+            || id_or_class(n)
+                .flat_map(|s| s.split([' ', '-', '_']))
+                .any(|word| matches!(word, "hidden" | "card" | "feed" | "none" | "ad" | "widget"))
+        {
+            return None;
+        }
+        // The share label alone can describe an inert layout container.
+        let layout = n != anchor
+            && matches!(n.value().name(), "section" | "div")
+            && n.value().attrs().all(|(key, _)| key == "class")
+            && n.attr("class").is_some_and(|c| {
+                c.split(['-', '_']).any(|w| w == "share")
+                    && c.split("share").all(|s| !super::NOISE.is_match(s))
+            });
+        if !layout && contested(n, url) {
+            return None;
+        }
+    }
+    Some(format!("{text}\n\n{selected}"))
+}
+
 // A public subheading may be separated from the first paragraph by several
 // columns. Require both the page identity and a selected, visible preview.
 // Never follow the teaser into the restricted sibling.
@@ -970,6 +1086,158 @@ fn offer_only(column: ElementRef, selected: &str) -> bool {
     })
 }
 
+fn read_parts(
+    regions: &[serde_json::Value],
+    parts: &mut std::collections::HashMap<String, bool>,
+) -> bool {
+    // Do not evaluate arbitrary CSS or guess at missing/conflicting parts.
+    regions.iter().all(|part| {
+        let Some(selectors) = part["cssSelector"].as_str() else {
+            return false;
+        };
+        let Some(free) = part["isAccessibleForFree"].as_bool() else {
+            return false;
+        };
+        part["@type"] == "WebPageElement"
+            && part.as_object().is_some_and(|p| p.len() == 3)
+            && selectors.split(',').all(|selector| {
+                selector.trim().strip_prefix('.').is_some_and(|class| {
+                    !class.is_empty()
+                        && class
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        && parts.insert(class.to_owned(), free).is_none()
+                })
+            })
+    })
+}
+
+fn closed_parts(
+    heading: ElementRef,
+    url: &str,
+    confirms: impl Fn(&serde_json::Value) -> bool,
+) -> Option<impl Fn(ElementRef) -> bool> {
+    let title = super::visible_heading(heading, &HashSet::new());
+    let mut parts = std::collections::HashMap::new();
+    let valid = super::article_declaration(heading, |item| {
+        let page = &item["mainEntityOfPage"];
+        let part = &item["hasPart"];
+        let regions = part
+            .as_array()
+            .map_or(std::slice::from_ref(part), Vec::as_slice);
+        item["isAccessibleForFree"] == false
+            && !title.is_empty()
+            && item["headline"]
+                .as_str()
+                .is_some_and(|v| normalize(v) == title)
+            && (page == url || page["@id"] == url)
+            && page.get("url").is_none_or(|u| u == url)
+            && item.get("url").is_none_or(|v| v == url)
+            && read_parts(regions, &mut parts)
+            && confirms(item)
+    });
+    // Mixed declarations have their own public-preview path below.
+    if valid != Some(true) || parts.is_empty() || parts.values().any(|free| *free) {
+        return None;
+    }
+
+    if parts.keys().any(|k| {
+        let k = k.strip_prefix('-').unwrap_or(k);
+        !k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '-')
+    }) {
+        return None;
+    }
+    Some(move |n: ElementRef| n.value().classes().any(|class| parts.contains_key(class)))
+}
+
+// A clipped subscriber section can outscore the public introduction.
+// Keep the document intact for dates, access checks and public previews.
+// Restrict scoring to whole, unaffected blocks from this story.
+pub(super) fn excluded_blocks(doc: &Html, url: &str) -> Option<HashSet<super::NodeId>> {
+    use super::{owner_layout, Edge};
+    let root = doc.root_element();
+    let mut headings = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1");
+    let heading = headings.next()?;
+    let story = heading
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|n| n.value().name() == "article")?;
+    if headings.next().is_some()
+        || super::embedded::conflicting_url_with_alias(root, url, |u| u == url)
+    {
+        return None;
+    }
+    let closed = closed_parts(heading, url, |_| true)?;
+    let request = url::Url::parse(url).ok()?;
+    let other_page = |n: ElementRef| {
+        ["data-story-url", "data-article-url", "data-post-url"]
+            .iter()
+            .filter_map(|k| n.attr(k))
+            .any(|s| {
+                request.join(s).is_ok_and(|mut owner| {
+                    owner.set_fragment(None);
+                    owner != request
+                })
+            })
+    };
+    // Stock boards with their own captions often sit beside a restricted
+    // report. Keep tables within the story and any separate article body.
+    let detached_table = |n: ElementRef| {
+        n.value().name() == "table"
+            && n.child_elements().any(|e| e.value().name() == "caption")
+            && !n
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|a| a.value().name() == "article" || super::has_itemprop(a, "articleBody"))
+    };
+    // A headline can live in a different article node from its public body.
+    // Exclude the declared sections themselves, never everything outside
+    // the headline's container. A local CMS id alone says nothing about the URL.
+    let mut excluded = HashSet::new();
+    let mut has_closed_text = false;
+    let mut skip = None;
+    for edge in root.traverse() {
+        match edge {
+            Edge::Open(node) => {
+                let Some(n) = ElementRef::wrap(node) else {
+                    continue;
+                };
+                if skip.is_none() {
+                    let separate = n != story
+                        && n.value().name() == "article"
+                        && owner_layout::article_conflict(n, url);
+                    if closed(n) {
+                        if !n.text().any(|v| !v.trim().is_empty()) {
+                            continue;
+                        }
+                        has_closed_text = true;
+                        // Never splice around a hidden negative or separator.
+                        // Invalidate the enclosing passage as a whole.
+                        for parent in n.ancestors() {
+                            if !excluded.insert(parent.id()) {
+                                break;
+                            }
+                        }
+                    } else if !separate
+                        && !owner_layout::comment_markup(n)
+                        && !other_page(n)
+                        && !detached_table(n)
+                    {
+                        continue;
+                    }
+                    skip = Some(n.id());
+                }
+                excluded.insert(n.id());
+            }
+            Edge::Close(n) if Some(n.id()) == skip => skip = None,
+            _ => {}
+        }
+    }
+    has_closed_text.then_some(excluded)
+}
+
 // Some subscription articles declare both the public preview and the paid
 // continuation in NewsArticle.hasPart. Only use visible paragraphs from
 // explicitly free regions of the same story. Never read a body from JSON.
@@ -1022,26 +1290,7 @@ pub(super) fn declared_parts(doc: &Html, url: &str, title: &str, selected: &str)
         if embedded::disputed_state(&publication) {
             return false;
         }
-        // Do not evaluate arbitrary CSS or guess at missing/conflicting parts.
-        regions.iter().all(|part| {
-            let Some(selectors) = part["cssSelector"].as_str() else {
-                return false;
-            };
-            let Some(free) = part["isAccessibleForFree"].as_bool() else {
-                return false;
-            };
-            part["@type"] == "WebPageElement"
-                && part.as_object().is_some_and(|p| p.len() == 3)
-                && selectors.split(',').all(|selector| {
-                    selector.trim().strip_prefix('.').is_some_and(|class| {
-                        !class.is_empty()
-                            && class
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                            && parts.insert(class.to_owned(), free).is_none()
-                    })
-                })
-        })
+        read_parts(regions, &mut parts)
     });
     if valid != Some(true) || !parts.values().any(|free| !free) || !parts.values().any(|free| *free)
     {

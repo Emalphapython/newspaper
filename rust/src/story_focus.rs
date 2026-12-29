@@ -450,6 +450,7 @@ fn corroborated_child(
 pub(super) fn recover(
     doc: &Html,
     html: &str,
+    url: &str,
     article: &Article,
     markers: &markers::Markers,
 ) -> Option<String> {
@@ -525,16 +526,21 @@ pub(super) fn recover(
     };
     let mut headings = elements().filter(|e| e.value().name() == "h1" && visible(*e));
     let heading = headings.next()?;
-    if headings.next().is_some() || visible_heading(heading, &empty) != title {
+    if headings.next().is_some() {
         return None;
     }
+    let displayed = visible_heading(heading, &empty);
     // Separate paragraph wrappers can leave a single section as the winner.
     if markers.text_paragraph {
-        if let Some(body) = anchored_sections(heading, article, &empty) {
+        let page = layout_recovery::Page::new(doc, url);
+        if let Some(body) = anchored_sections(heading, article, &displayed, &page) {
             if !recovery_locked(doc, html) && !embedded_restricted(doc, html) {
                 return Some(body);
             }
         }
+    }
+    if displayed != title {
+        return None;
     }
     if heading.attr("data-testid") == Some("video-title") {
         let panel = heading.ancestors().nth(1).and_then(ElementRef::wrap)?;
@@ -1328,11 +1334,50 @@ fn streamed(root: ElementRef, title: &str, description: &str) -> Option<String> 
     (lines.len() > 1 && lines[0].starts_with(description)).then(|| lines.join("\n\n"))
 }
 
+// Repeated layouts can contain a nested story or a link to a separate report.
+pub(super) fn foreign_report(n: ElementRef, url: &str) -> bool {
+    n.attr("data-post-url").is_some_and(|v| v != url)
+        || n.value().name() == "article"
+        || named(n, "article-detail")
+        || matches!(n.attr("role"), Some("article" | "comment"))
+        || n.attr("itemtype").is_some_and(|types| {
+            types
+                .split_ascii_whitespace()
+                .any(|t| t.ends_with("Article"))
+        })
+        || n.value().name() == "a"
+            && n.attr("rel").is_some_and(|v| {
+                v.split_ascii_whitespace()
+                    .any(|r| r.eq_ignore_ascii_case("bookmark"))
+            })
+}
+
+// Plain text cannot preserve a deletion or the scale of a raised digit.
+pub(super) fn ambiguous_inline(n: ElementRef) -> bool {
+    matches!(n.value().name(), "del" | "s" | "strike")
+        || matches!(n.value().name(), "sup" | "sub")
+            && n.text().any(|t| t.contains(char::is_numeric))
+        || n.attr("style")
+            .is_some_and(|s| s.to_ascii_lowercase().contains("line-through"))
+}
+
+// Flattening adjacent text nodes must not invent a different number.
+pub(super) fn joined_digits(n: ElementRef) -> bool {
+    let mut digit = false;
+    n.text().filter(|t| !t.is_empty()).any(|t| {
+        let joined = digit && t.starts_with(char::is_numeric);
+        digit = t.ends_with(char::is_numeric);
+        joined
+    })
+}
+
 fn anchored_sections(
     heading: ElementRef,
     article: &Article,
-    empty: &HashSet<&str>,
+    displayed: &str,
+    page: &layout_recovery::Page,
 ) -> Option<String> {
+    let empty = &HashSet::new();
     let story = heading
         .ancestors()
         .filter_map(ElementRef::wrap)
@@ -1345,27 +1390,79 @@ fn anchored_sections(
     if bodies.next().is_some() {
         return None;
     }
+    let alternate = displayed != article.title;
+    let disputed = |n: ElementRef| {
+        owner_layout::disputed_report(n, page.url)
+            || ambiguous_inline(n)
+            || n != story && foreign_report(n, page.url)
+    };
+    if alternate {
+        // The same public story must explicitly pair both titles and the
+        // visible introduction. Metadata never supplies the recovered prose.
+        let mut leads = story
+            .descendent_elements()
+            .filter(|n| named(*n, "article-lead"));
+        let lead = leads.next()?;
+        if leads.next().is_some()
+            || story.attr("data-post-url").is_some_and(|v| v != page.url)
+            || heading
+                .ancestors()
+                .chain(heading.descendants())
+                .chain(lead.ancestors())
+                .chain(lead.descendants())
+                .filter_map(ElementRef::wrap)
+                .any(|n| disputed(n) || n.value().name() == "a")
+            || !embedded::confirms_titles(
+                page,
+                displayed,
+                &article.title,
+                &visible_heading(lead, empty),
+            )
+        {
+            return None;
+        }
+    }
+    let visible = |p: ElementRef| {
+        std::iter::once(p)
+            .chain(p.ancestors().filter_map(ElementRef::wrap))
+            .all(public_element)
+    };
+    let link = |n: ElementRef| n.value().name() == "a" && n.attr("href").is_some();
     let mut lines = Vec::new();
-    for p in body
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .filter(|e| matches!(e.value().name(), "p" | "h2" | "h3"))
-    {
-        if !p
-            .ancestors()
-            .filter_map(ElementRef::wrap)
-            .take_while(|e| *e != body)
-            .any(|e| named(e, "text-paragraph"))
+    for p in body.descendent_elements() {
+        // A recommendation can put its linked heading outside the prose wrapper.
+        if alternate && owner_layout::linked_heading(p) && visible(p) {
+            return None;
+        }
+        if !matches!(p.value().name(), "p" | "h2" | "h3")
+            || !p
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .take_while(|e| *e != body)
+                .any(|e| named(e, "text-paragraph"))
+            || !visible(p)
         {
             continue;
         }
-        if std::iter::once(p)
-            .chain(p.ancestors().filter_map(ElementRef::wrap))
-            .any(|e| hidden(e, true, empty, false, false) || hidden_control(e) || access_marker(e))
+        if alternate
+            && (p
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|n| link(n) || disputed(n))
+                || p.descendent_elements().any(disputed)
+                || joined_digits(p))
         {
-            continue;
+            return None;
         }
         let line = visible_heading(p, empty);
+        // An inline citation can be useful, but a linked headline followed
+        // by punctuation is still a link to another report.
+        if alternate
+            && p.descendent_elements().any(link)
+            && filtered_text(p, link).len() * 2 < line.len()
+        {
+            return None;
+        }
         if !line.is_empty() {
             lines.push(line);
         }
@@ -1375,8 +1472,12 @@ fn anchored_sections(
     }
     let text = lines.join("\n\n");
 
-    (!article.text.is_empty() && text.len() > article.text.len() && text.contains(&article.text))
-        .then_some(text)
+    let (before, after) = text.split_once(&article.text)?;
+    (!article.text.is_empty()
+        && text.len() > article.text.len()
+        && (before.is_empty() || before.ends_with("\n\n"))
+        && (after.is_empty() || after.starts_with("\n\n")))
+    .then_some(text)
 }
 
 // An affiliate URL list, a notification prompt or a succession of clipped
@@ -2309,7 +2410,7 @@ mod tests {
  article.title=title.into();
  article.text=winner.into();
  let markup=format!("<meta property='og:title' content='{title}'><meta property='og:description' content='{lead}'><h1>{title}</h1><div>{body}</div>");
- let recover_page=|s:&str|recover(&Html::parse_document(s),s,&article,&markers::Markers::scan(s));
+ let recover_page=|s:&str|recover(&Html::parse_document(s),s,"",&article,&markers::Markers::scan(s));
  assert!(recover_page(&markup).unwrap().contains("revised projections"));
  assert!(recover_page(&markup.replace("</h1><div>", "</h1><div hidden>")).is_none());
  assert!(recover_page(&markup.replace(&format!("content='{lead}'"), "content='Other news'")).is_none());

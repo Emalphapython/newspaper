@@ -222,6 +222,7 @@ layout_markers! {
     featured_video: "FeaturedVideo",
     featured_media: "FeaturedMedia",
     body_items_wrapper: "bodyItems-wrapper",
+    price_cells: "</sup>" | "<li><div" | "<li><span" | "</div></li>" | "</span></li>",
     link_colon: "</a>:",
     cellpadding_0: "cellpadding=\"0\"",
     quote_hdr: "quote-hdr",

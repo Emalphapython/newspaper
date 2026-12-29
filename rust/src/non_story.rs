@@ -49,6 +49,32 @@ fn stamped_byline(text: &str) -> bool {
     date::resolve("", &[stamp]).is_some()
 }
 
+// A translated wire can expose just its publication stamp and attribution.
+// Require two complete lines. A fact before, after or within them survives.
+pub(super) fn translated_credit(text: &str) -> bool {
+    if !text.contains(':') || !text.contains("\n\n") {
+        return false;
+    }
+    static CREDIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\A(?:published on|veröffentlicht am|publié le|publicado el) ",
+            r"([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{2}[./][0-9]{2}[./][0-9]{4}) ",
+            r"(?:at|um|à|a las) ([0-9]{1,2}:[0-9]{2})\n\n",
+            r"(?-i:\p{Lu}[\p{L}\p{M}’'-]+(?: \p{Lu}[\p{L}\p{M}’'-]+){0,2}) [-–—] ",
+            r"(?:translated by|übersetzt von|traduit par|traducido por) ",
+            r"(?-i:\p{Lu}[\p{L}\p{M}’'-]+(?: \p{Lu}[\p{L}\p{M}’'-]+){0,2})\z"
+        ))
+        .unwrap()
+    });
+    let Some(parts) = CREDIT.captures(text) else {
+        return false;
+    };
+    let stamp = format!("{} {}", &parts[1], &parts[2]);
+    ["%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M", "%d/%m/%Y %H:%M"]
+        .iter()
+        .any(|fmt| chrono::NaiveDateTime::parse_from_str(&stamp, fmt).is_ok())
+}
+
 pub(crate) fn standalone(text: &str) -> bool {
     if text.is_empty() || text.len() > 256 {
         return false;
