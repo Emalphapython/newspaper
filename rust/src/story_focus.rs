@@ -1257,19 +1257,19 @@ fn streamed(root: ElementRef, title: &str, description: &str) -> Option<String> 
             wire.push_str(&serde_json::from_str::<String>(raw).ok()?);
         }
     }
-    let heading = format!("\"n_head\":{}", serde_json::to_string(title).ok()?);
-    let item = wire.split_once(&heading)?.1.split('}').next()?;
-    let key = item.split_once("\"n_details\":\"$")?.1.split('"').next()?;
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // Only the minimal two-record format is anonymous. Richer records must
+    // pass flight_article's route and publication checks, with no second try
+    // based on a substring of a rejected record.
+    let (key, encoded) = wire.split_once(":T")?;
+    let (size, bytes) = encoded.split_once(',')?;
+    let (raw, rest) = bytes.split_at_checked(usize::from_str_radix(size, 16).ok()?)?;
+    let (id, row) = rest.split_once(':')?;
+    let valid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid(key) || !valid(id) || id == key || raw.contains('<') || !raw.starts_with("&lt;p") {
         return None;
     }
-    let prefix = format!("{key}:T");
-    let encoded = wire.lines().find_map(|line| line.strip_prefix(&prefix))?;
-    let (size, _) = encoded.split_once(',')?;
-    let length = usize::from_str_radix(size, 16).ok()?;
-    let start = wire.find(&format!("{prefix}{size},"))? + prefix.len() + size.len() + 1;
-    let raw = wire.get(start..)?.get(..length)?;
-    if raw.contains('<') || !raw.starts_with("&lt;p") {
+    let record: serde_json::Value = serde_json::from_str(row).ok()?;
+    if record != serde_json::json!({"newsData":{"n_head":title,"n_details":format!("${key}")}}) {
         return None;
     }
     let decoded = Html::parse_fragment(raw)

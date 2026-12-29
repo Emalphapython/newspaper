@@ -521,6 +521,78 @@ pub(crate) use public_copy::{
 mod public_template;
 pub(crate) use public_template::{default_story, template_text};
 
+// A headline panel or just the middle of the story may render first.
+// Preserve a visible report in full, even a short correction under its heading.
+pub(super) fn complete_report(
+    doc: &Html,
+    html: &str,
+    url: &str,
+    article: &crate::Article,
+) -> Option<String> {
+    let root = doc.root_element();
+    let lead = super::open_graph(root, "og:description")?;
+    if lead.chars().nth(39).is_none() || article.text.contains(lead) {
+        return None;
+    }
+    let (body, _) = flight_article(doc, html, url, false)?;
+    let text = super::public_body(&body, &article.language);
+    if !text.starts_with(lead) {
+        return None;
+    }
+    let short_lines = article
+        .text
+        .lines()
+        .all(|line| line.chars().nth(130).is_none());
+    let headlines = short_lines
+        && !root.descendent_elements().any(|h| {
+            h.value().name() == "h1"
+                && super::headline_article(h).is_some()
+                && super::visible_heading(h, &Default::default()) == article.title
+        });
+    (headlines || normalize(&text).contains(&normalize(&article.text))).then_some(text)
+}
+
+fn alignment(name: &str, value: &str) -> bool {
+    let Some((key, align)) = value.trim().trim_end_matches(';').split_once(':') else {
+        return false;
+    };
+    name == "style"
+        && key.trim() == "text-align"
+        && matches!(
+            align.trim(),
+            "justify" | "left" | "right" | "center" | "start" | "end"
+        )
+}
+
+// Alignment and ordinary emphasis don't change the identity of a paragraph.
+// Check the visible lead and leave line breaks to the normal HTML extractor.
+fn matching_opening(body: &str, lead: &str) -> bool {
+    if body
+        .strip_prefix("<p>")
+        .is_some_and(|s| s.starts_with(lead))
+    {
+        return true;
+    }
+    let fragment = Html::parse_fragment(body);
+    let root = fragment.root_element();
+    let Some(first) = root.child_elements().next() else {
+        return false;
+    };
+    first.value().name() == "p"
+        && first.text().collect::<String>().starts_with(lead)
+        && root
+            .descendent_elements()
+            .skip(1)
+            .all(|e| match e.value().name() {
+                "p" => e
+                    .value()
+                    .attrs()
+                    .all(|(name, value)| alignment(name, value)),
+                "strong" | "em" | "b" | "i" | "br" => e.value().attrs().next().is_none(),
+                _ => false,
+            })
+}
+
 // React Flight sends either inline HTML or a byte-counted T record, which
 // can span several script tags. Read only a unique published article bound
 // to both the current route parameter and the page headline.
@@ -565,6 +637,7 @@ pub(crate) fn flight_article(
     let mut records = std::collections::HashMap::new();
     let mut ids = std::collections::HashSet::new();
     let mut publication = None;
+    let mut news_record = false;
     let mut rest = wire.as_str();
     let mut story = None;
     while !rest.is_empty() {
@@ -620,7 +693,7 @@ pub(crate) fn flight_article(
                     continue;
                 }
                 let props = &node[3];
-                if restricted_part(props) || (linked && unpublished_or_restricted(props)) {
+                if disputed_state(props) {
                     return None;
                 }
                 // Bare text must be reached through neutral component
@@ -670,16 +743,17 @@ pub(crate) fn flight_article(
                     || id == 0
                     || url.rsplit_once('/')?.1 != id.to_string()
                     || super::open_graph(doc.root_element(), "og:url")? != url
+                    || conflicting_url(doc.root_element(), url)
                     || data.get("url").is_some_and(|v| v != url)
                     || data["n_status"] != 3
                     || !data["deleted_at"].is_null()
-                    || restricted_part(data)
+                    || disputed_state(data)
                 {
                     return None;
                 }
                 let key = data["n_details"].as_str()?.strip_prefix('$')?;
                 let raw = records.get(key)?;
-                if !raw.starts_with("&lt;p&gt;") || raw.contains('<') {
+                if !raw.starts_with("&lt;p") || raw.contains('<') {
                     return None;
                 }
                 let body = Html::parse_fragment(raw)
@@ -687,9 +761,10 @@ pub(crate) fn flight_article(
                     .text()
                     .collect::<String>();
                 let lead = super::open_graph(doc.root_element(), "og:description")?;
-                if lead.chars().count() < 40 || !body.strip_prefix("<p>")?.starts_with(lead) {
+                if lead.chars().count() < 40 || !matching_opening(&body, lead) {
                     return None;
                 }
+                news_record = true;
                 story = Some(body);
             }
         }
@@ -735,7 +810,7 @@ pub(crate) fn flight_article(
             story = Some(body.to_owned());
         }
     }
-    if publication.is_some()
+    if (publication.is_some() || news_record)
         && (ambiguous
             || !html
                 .rsplit_once("self.__next_f.push([1,")?
