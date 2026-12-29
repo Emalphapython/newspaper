@@ -1747,6 +1747,167 @@ fn linked_destination(request: &url::Url, link: ElementRef) -> Option<url::Url> 
         .then_some(to)
 }
 
+// A completed tab can contain several full reports, each introduced by a
+// permalink. Only change the winning column when it links to a different
+// story and the requested column has its own corroborated opening.
+pub(super) fn streamed_post(
+    rows: &[Passage],
+    page: &layout_recovery::Page,
+    winner: NodeId,
+    completed: &HashSet<&str>,
+) -> Option<NodeId> {
+    let url = page.url;
+    if completed.is_empty() || url.is_empty() {
+        return None;
+    }
+    let column = page.doc.tree.get(winner).and_then(ElementRef::wrap)?;
+    let other = column.prev_siblings().find_map(ElementRef::wrap)?;
+    let panel = column
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|e| e.attr("role") == Some("tabpanel"))?;
+    if panel.attr("data-state") != Some("active")
+        || !panel
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|n| n.attr("id").is_some_and(|id| completed.contains(id)))
+        || !heading_tag(other.value().name())
+    {
+        return None;
+    }
+    let root = page.doc.root_element();
+    let request = url::Url::parse(url).ok()?;
+    let link = |h: ElementRef| {
+        let mut children = h.child_elements();
+        let a = children.next().filter(|a| a.value().name() == "a")?;
+        if children.next().is_some() || a.attr("rel").is_some() || a.attr("download").is_some() {
+            return None;
+        }
+        linked_destination(&request, a)
+    };
+    // A linked heading can introduce a correction within this same report.
+    // A contradictory ownership declaration rules out moving the selection.
+    if column
+        .descendants()
+        .chain(other.descendants())
+        .filter_map(ElementRef::wrap)
+        .chain(
+            column
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .take_while(|n| *n != panel),
+        )
+        .any(|e| {
+            [
+                "itemid",
+                "data-story-url",
+                "data-article-url",
+                "data-page-url",
+                "data-url",
+            ]
+            .iter()
+            .any(|k| {
+                e.attr(k).is_some_and(|v| {
+                    request.join(v).is_ok_and(|s| {
+                        s.origin() == request.origin() && story_path(&s) == story_path(&request)
+                    })
+                })
+            })
+        })
+    {
+        return None;
+    }
+    let peer = link(other)?;
+    let peer_name = visible_heading(other, completed);
+    if !matches!(request.scheme(), "http" | "https")
+        || request.query().is_some()
+        || request.fragment().is_some()
+        || peer.query().is_some()
+        || peer.fragment().is_some()
+        || story_path(&peer) == story_path(&request)
+        || story_path(&peer).rsplit_once('/')?.0 != story_path(&request).rsplit_once('/')?.0
+        || peer_name.is_empty()
+        || !links_elsewhere(root, other, &peer_name, url)
+    {
+        return None;
+    }
+    let mut matches = panel
+        .descendent_elements()
+        .filter(|e| heading_tag(e.value().name()) && link(*e).as_ref() == Some(&request));
+    let heading = matches.next()?;
+    let body = next_element(heading)?;
+    let name = visible_heading(heading, completed);
+    name.chars().nth(11)?;
+    if matches.next().is_some()
+        || heading.value().name() != other.value().name()
+        || body.value().name() != column.value().name()
+        || name != visible_heading(heading.child_elements().next()?, completed)
+        || name == peer_name
+        || root.descendent_elements().any(|n| {
+            n.value().name() == "title"
+                && !page.matches_heading(&name, &visible_heading(n, completed))
+        })
+        || !page.agrees("og:type", true, |s| s == "article")
+        || !page.agrees("og:url", true, |s| s == url)
+        || !page.agrees("og:title", true, |s| page.matches_heading(&name, s))
+        || !page.permits_recovery()
+    {
+        return None;
+    }
+    let blocked = |n: ElementRef| {
+        if n.attr("id").is_some_and(|id| completed.contains(id)) {
+            return n
+                .value()
+                .attrs()
+                .any(|(k, _)| !matches!(k, "id" | "hidden"));
+        }
+        owner_layout::disputed_report(n, url)
+            || n.attr("role") == Some("tabpanel") && n != panel
+            || matches!(n.value().name(), "article" | "h1")
+            || article_body(n)
+    };
+    if heading
+        .ancestors()
+        .chain(heading.descendants())
+        .chain(body.descendants())
+        .chain(other.descendants())
+        .filter_map(ElementRef::wrap)
+        .any(blocked)
+        || body.descendent_elements().any(owner_layout::linked_heading)
+    {
+        return None;
+    }
+    let mut prose = rows.iter().filter(|p| {
+        p.groups.first() == Some(&body.id())
+            && p.score > 0
+            && p.paragraph
+            && p.unlinked
+            && p.text.chars().nth(39).is_some()
+            && !p.text.ends_with('…')
+            && !p.text.ends_with("...")
+    });
+    let lead = prose.next()?;
+    let second = prose.find(|p| p.text != lead.text)?;
+    let intro = embedded::unique_meta(root, url, "og:description")?;
+    intro.chars().nth(59)?;
+    if body.child_elements().next()?.id() != lead.id
+        || !lead.text.starts_with(intro)
+        || rows.iter().any(|p| {
+            p.groups.first() != Some(&body.id())
+                && (p.text.contains(intro) || p.text.contains(&second.text))
+        })
+    {
+        return None;
+    }
+    let embedded::ArticleRecord::Single(record) = embedded::matching_report(page.doc, &name, url)
+    else {
+        return None;
+    };
+    record
+        .is_none_or(|t| t.contains(&lead.text) && t.contains(&second.text))
+        .then_some(body.id())
+}
+
 // A permalink can serve the site's front page. Confirm the mismatch
 // independently in both the canonical URL and the Open Graph metadata.
 fn homepage_request(root: ElementRef, url: &str, title: &str) -> Option<url::Url> {

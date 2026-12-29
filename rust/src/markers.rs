@@ -91,6 +91,7 @@ layout_markers! {
     disclosure_title: "disclosure-title",
     popup: "-popup",
     article_free: "articleFree",
+    click_handler: ".onclick",
     transcrip: "transcrip",
     aria_controls: "aria-controls",
     editorial_context: "resume_article" | "article-heading" | "gallery-image__text"

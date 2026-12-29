@@ -165,6 +165,144 @@ fn detached_lead(
     Some(line)
 }
 
+pub(super) fn calendar_date(value: &str) -> Option<chrono::NaiveDate> {
+    if value.len() != 10 {
+        return None;
+    }
+    ["%d/%m/%Y", "%Y-%m-%d", "%d.%m.%Y"]
+        .iter()
+        .find_map(|f| chrono::NaiveDate::parse_from_str(value, f).ok())
+}
+
+// A date and a linked venue can score as navigation. Restore only the
+// visible facts immediately above the selected event description. The
+// event record corroborates their owner, never supplies article text.
+fn event_details(
+    heading: ElementRef,
+    title: &str,
+    text: &str,
+    segments: &HashSet<&str>,
+    page: &super::layout_recovery::Page<'_>,
+) -> Option<String> {
+    use crate::{embedded, owner_layout};
+    let date = next_element(heading).filter(|n| n.value().name() == "p")?;
+    let venue = next_element(date)?;
+    let admission = next_element(venue)?;
+    let body = next_element(admission)?;
+    let facts = [date, venue, admission];
+    if !matches!(body.value().name(), "div" | "section")
+        || !text.contains("\n\n")
+        || facts.iter().any(|p| p.value().name() != "p")
+        || [date, admission].iter().any(|p| {
+            p.child_elements().any(|n| {
+                !matches!(n.value().name(), "i" | "span") || n.text().any(|s| !s.trim().is_empty())
+            })
+        })
+    {
+        return None;
+    }
+    let link = venue.child_elements().find(|n| n.value().name() == "a")?;
+    let owner = page.url;
+    let url = url::Url::parse(owner).ok()?;
+    let disputed = |n| owner_layout::disputed_report(n, owner);
+    if heading
+        .ancestors()
+        .chain(heading.descendants())
+        .chain(facts.iter().flat_map(|n| n.descendants()))
+        .filter_map(ElementRef::wrap)
+        .any(disputed)
+        || disputed(body)
+        || !page.agrees("og:url", true, |v| v == owner)
+        || embedded::conflicting_url(page.doc.root_element(), owner)
+        || !page.permits_recovery()
+    {
+        return None;
+    }
+    let name = checked_prose(heading, segments, 6)?;
+    if !title.contains(&name) || !page.agrees("og:title", true, |title| title.contains(&name)) {
+        return None;
+    }
+    let when = checked_prose(date, segments, 8)?;
+    let place = context_prose(venue, segments, 4, true)?;
+    let fee = checked_prose(admission, segments, 2)?;
+    if when.len() > 64
+        || place.len() > 200
+        || fee.len() > 120
+        || !place.starts_with(&visible_heading(link, segments))
+    {
+        return None;
+    }
+    let mut selected = text.split("\n\n");
+    for p in body.child_elements().filter(|p| p.value().name() == "p") {
+        if p.descendants().filter_map(ElementRef::wrap).any(disputed)
+            || context_line(p, segments, 12)? != selected.next()?
+        {
+            return None;
+        }
+    }
+    if selected.next().is_some() {
+        return None;
+    }
+    let event = event_record(page.doc)?;
+    let entity = &event["mainEntityOfPage"];
+    let start = chrono::DateTime::parse_from_rfc3339(event["startDate"].as_str()?).ok()?;
+    let description = event["description"].as_str()?;
+    if event["name"] != name
+        || event["url"] != owner
+        || event.get("canonicalUrl").is_some_and(|v| v != owner)
+        || event.get("eventStatus").is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| s.rsplit('/').next() != Some("EventScheduled"))
+        })
+        || entity["@id"] != owner
+        || entity.get("url").is_some_and(|s| s != owner)
+        || embedded::disputed_state_with(entity, &["isMembersOnly"])
+        || event["location"]["name"] != visible_heading(link, segments)
+        || event["location"]["url"] != url.join(link.attr("href")?).ok()?.as_str()
+        || calendar_date(when.split_whitespace().next_back()?)? != start.date_naive()
+        || description.contains('<')
+    {
+        return None;
+    }
+    let decoded = scraper::Html::parse_fragment(description)
+        .root_element()
+        .text()
+        .collect::<String>();
+    (normalize(&decoded) == normalize(text)).then(|| format!("{when}\n\n{place}\n\n{fee}\n\n"))
+}
+
+// A breadcrumb does not identify a second story. A second event,
+// article or unrecognized record makes ownership uncertain.
+pub(super) fn event_record(doc: &scraper::Html) -> Option<serde_json::Value> {
+    use crate::embedded;
+    let mut found = None;
+    for script in doc
+        .root_element()
+        .descendent_elements()
+        .filter(|s| embedded::structured_script(*s))
+    {
+        let data: serde_json::Value =
+            serde_json::from_str(script.text().next().filter(|s| s.len() <= 262144)?).ok()?;
+        let items = match data {
+            serde_json::Value::Array(items) => items,
+            item => vec![item],
+        };
+        for item in items {
+            if item["@type"] == "BreadcrumbList" {
+                continue;
+            }
+            if found.is_some()
+                || !item["@type"].as_str()?.ends_with("Event")
+                || script.parent().and_then(ElementRef::wrap)?.value().name() != "head"
+            {
+                return None;
+            }
+            found = Some(item);
+        }
+    }
+    found
+}
+
 pub(super) fn restore(
     headings: &[ElementRef],
     summaries: &[ElementRef],
@@ -176,6 +314,12 @@ pub(super) fn restore(
 ) {
     if text.is_empty() {
         return;
+    }
+    if let [h] = headings {
+        if let Some(facts) = event_details(*h, title, text, segments, page) {
+            text.insert_str(0, &facts);
+            return;
+        }
     }
     if let Some((offset, lead)) = opening(headings, desc, text, segments) {
         if !text.contains(&lead) {
