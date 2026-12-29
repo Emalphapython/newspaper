@@ -8319,6 +8319,11 @@ fn select_body(
                         _ if p.article.is_some() => inline_chart_data(panel),
                         _ => None,
                     };
+                    let rows = if rows.is_none() && i == last && p.sentence {
+                        price_rows::closing_tables(e, &p.text, layout)
+                    } else {
+                        rows
+                    };
                     if let Some(rows) = rows {
                         return Some((format!("{}\n\n{rows}", p.text.trim_end()), p.prose_group));
                     }
@@ -9340,6 +9345,15 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     disclaimer::strip(&doc, &mut article.text, || {
         *recovery_blocked || *embedded_blocked
     });
+    if markers.is_accessible_for_free
+        && (markers.react_stream || html.contains("cssSelector"))
+        && (article.text.is_empty() || notice_only(&article.text))
+        && !url.is_empty()
+    {
+        if let Some(deck) = public_previews::header_deck(&doc, url, &article.title) {
+            article.text = deck;
+        }
+    }
     let challenge = matches!(
         article.title.as_str(),
         "Radware Block Page" | "Radware Captcha Page"
