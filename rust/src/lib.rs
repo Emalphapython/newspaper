@@ -8340,11 +8340,26 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         html
     };
     let markers = markers::Markers::scan(html);
+    let excluded_blocks = if markers.is_accessible_for_free
+        && !url.is_empty()
+        && html.contains("hasPart")
+        && html.contains("cssSelector")
+    {
+        public_previews::excluded_blocks(&doc, url)
+    } else {
+        None
+    };
     let recovery_blocked = std::cell::LazyCell::new(|| recovery_locked(&doc, html));
     let embedded_blocked = std::cell::LazyCell::new(|| embedded_restricted(&doc, html));
-    let mut article = parse_page(&doc, url, language, &HashSet::new(), false, &|| {
-        !*recovery_blocked && !*embedded_blocked
-    });
+    let mut article = parse_page(
+        &doc,
+        url,
+        language,
+        &HashSet::new(),
+        false,
+        excluded_blocks.as_ref(),
+        &|| !*recovery_blocked && !*embedded_blocked,
+    );
     // An explicit preview slot holds public paragraphs. Keep other templates
     // inert, and stop at any non-paragraph element such as the signup card.
     if article.text.len() < 800
@@ -8813,6 +8828,18 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = lead;
         }
     }
+    if markers.article_body
+        && markers.is_accessible_for_free
+        && !article.text.is_empty()
+        && !url.is_empty()
+        && markers.article_end
+        && html.contains("cssSelector")
+        && !*recovery_blocked
+    {
+        if let Some(text) = public_previews::paired_intro(&doc, url, &article.text) {
+            article.text = text;
+        }
+    }
     if markers.first_element && !article.text.is_empty() && article.text.len() < 3000 {
         if let Some(preview) = public_previews::named_deck(&doc, url, &article) {
             (article.title, article.text) = preview;
@@ -8955,7 +8982,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             && markers.markdown)
         || markers.text_paragraph
     {
-        if let Some(body) = story_focus::recover(&doc, html, &article, &markers) {
+        if let Some(body) = story_focus::recover(&doc, html, url, &article, &markers) {
             article.text = body;
         }
     }
@@ -9093,6 +9120,11 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         && !*recovery_blocked
     {
         price_rows::restore(&doc, &mut article.text);
+    }
+    if markers.price_cells && article.text.contains("\n\n") {
+        price_rows::compact(&doc, url, &mut article, || {
+            *embedded_blocked || LOCKED.is_match(html)
+        });
     }
     if article.text.ends_with([':', '：']) && !*recovery_blocked && !*embedded_blocked {
         price_rows::final_list(&doc, url, &mut article.text);
@@ -9233,6 +9265,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         || masked_quotes_only(&article.text)
         || notice_only(&article.text)
         || non_story::standalone(&article.text)
+        || (excluded_blocks.is_some() && non_story::translated_credit(&article.text))
         || interstitial(&article.text)
         || (article.text.ends_with("...") || article.text.ends_with('…'))
             && html.contains("spinner")
@@ -11972,7 +12005,7 @@ fn parse_document(
     segments: &HashSet<&str>,
     retry: bool,
 ) -> Article {
-    parse_page(doc, url, language, segments, retry, &|| false)
+    parse_page(doc, url, language, segments, retry, None, &|| false)
 }
 
 fn parse_page(
@@ -11981,6 +12014,7 @@ fn parse_page(
     language: &str,
     segments: &HashSet<&str>,
     retry: bool,
+    excluded_blocks: Option<&HashSet<NodeId>>,
     allow_runs: &dyn Fn() -> bool,
 ) -> Article {
     let root = doc.root_element();
@@ -12783,6 +12817,9 @@ fn parse_page(
         .flatten()
         .map(str::to_owned)
         .collect();
+    if let Some(excluded) = excluded_blocks {
+        passages.retain(|p| !excluded.contains(&p.id));
+    }
     if let Some(panel) = restricted {
         passages.retain(|p| {
             doc.tree

@@ -193,6 +193,252 @@ fn patch(body: &mut String, anchor: &str, rows: &[String]) {
     body.replace_range(i + anchor.len()..end, &format!("\n\n{}", rows.join("\n\n")));
 }
 
+// A short label and its price may be separate, unscored blocks. Bind
+// them to already selected text without letting them compete as prose.
+pub(super) fn compact(
+    doc: &Html,
+    url: &str,
+    article: &mut super::Article,
+    denied: impl FnOnce() -> bool,
+) {
+    use super::story_focus::{ambiguous_inline, foreign_report, joined_digits};
+    use std::sync::LazyLock;
+    static CELL: LazyLock<scraper::Selector> =
+        LazyLock::new(|| scraper::Selector::parse("li:first-child > :nth-child(2)").unwrap());
+    static AMOUNT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^\p{Sc}\s*\d+(?:[.,]\d+| \d{3})*$").unwrap());
+    let body = &mut article.text;
+    let blocked = |e: ElementRef| {
+        static OTHER: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"(?i)(?:^|[-_\s])(?:ticker|live|offers?|carousel)(?:$|[-_\s])")
+                .unwrap()
+        });
+        excluded(e)
+            || super::owner_layout::disputed_report(e, url)
+            || id_or_class(e).any(|s| OTHER.is_match(s))
+            || e.attr("aria-live").is_some()
+            || e.attr("data-ticker").is_some()
+            || e.attr("disabled").is_some()
+            || e.attr("aria-disabled")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            || matches!(e.attr("role"), Some("timer" | "status" | "log"))
+            || e.attr("itemtype").is_some_and(|s| s.ends_with("/Offer"))
+    };
+    let caption = |tag: &str| matches!(tag, "p" | "h2" | "h3" | "h4" | "h5" | "h6");
+    // Skip empty layout slots, never a visible qualifier.
+    let image_label = |e: ElementRef| {
+        e.value().name() == "img" && e.attr("alt").is_some_and(|s| !s.trim().is_empty())
+    };
+    let content = |n: &ego_tree::NodeRef<'_, scraper::Node>| match ElementRef::wrap(*n) {
+        Some(e) => {
+            !matches!(e.value().name(), "script" | "style")
+                && (e.text().any(|s| !s.trim().is_empty())
+                    || e.descendent_elements().any(image_label))
+        }
+        None => n.value().as_text().is_some_and(|s| !s.trim().is_empty()),
+    };
+    // Avoid paying for a page-wide lock or ownership scan on unrelated lists.
+    let Some((panel, heading, prior, cue)) = doc
+        .select(&CELL)
+        .filter(|c| AMOUNT.is_match(&words(*c)))
+        .take(24)
+        .flat_map(|c| c.ancestors().take(7).filter_map(ElementRef::wrap))
+        .filter(|p| matches!(p.value().name(), "div" | "section"))
+        .find_map(|panel| {
+            let previous = panel
+                .prev_siblings()
+                .find(content)
+                .and_then(ElementRef::wrap)
+                .filter(|e| e.value().name() == "p")?;
+            let heading = panel
+                .descendent_elements()
+                .find(|e| caption(e.value().name()))?;
+            let (prior, cue) = (words(previous), words(heading));
+            ((40..=2400).contains(&prior.len())
+                && cue.len() <= 240
+                && !blocked(previous)
+                && body.contains(&format!("{prior}\n\n{cue}\n\n")))
+            .then_some((panel, heading.id(), prior, cue))
+        })
+    else {
+        return;
+    };
+    let nodes = || doc.root_element().descendent_elements();
+    let mut heads = nodes().filter(|n| n.value().name() == "h1");
+    let Some(head) = heads.next() else { return };
+    let owner = |e: ElementRef| {
+        e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .find(|n| foreign_report(*n, url))
+            .map(|n| n.id())
+    };
+    // A lock badge on an unrelated link describes its destination.
+    // Explicit access denials and any locks in this panel still apply.
+    if denied()
+        || heads.next().is_some()
+        || words(head) != article.title
+        || blocked(head)
+        || owner(head) != owner(panel)
+        || nodes().any(|e| {
+            access_marker(e)
+                && (super::explicit_denial(e)
+                    || !e
+                        .ancestors()
+                        .take(2)
+                        .filter_map(ElementRef::wrap)
+                        .any(|a| a.value().name() == "a" && a.attr("href").is_some()))
+        })
+        || panel
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|e| blocked(e) || e.value().name() == "a")
+    {
+        return;
+    }
+    // Two copies can share a selected heading but disagree on prices.
+    // A short note just outside the panel may also qualify the amounts.
+    if nodes().any(|e| e.id() != heading && caption(e.value().name()) && words(e) == cue)
+        || panel.next_siblings().find(content).is_some_and(|n| {
+            ElementRef::wrap(n).is_none_or(|e| {
+                matches!(
+                    e.value().name(),
+                    "small" | "span" | "strong" | "em" | "time"
+                )
+            })
+        })
+    {
+        return;
+    }
+    // Disclosures with ancillary links need a local, enabled control.
+    // No link can supply a label or a value.
+    if panel.descendent_elements().any(|e| e.value().name() == "a")
+        && !panel.child_elements().last().is_some_and(|a| {
+            a.value().name() == "a"
+                && named(a, "toggle")
+                && !words(a).is_empty()
+                && a.attr("onclick").is_none()
+                && a.attr("data-href").is_none()
+                && a.attr("href")
+                    .is_some_and(|s| matches!(s.trim_end_matches(';'), "#" | "javascript:void(0)"))
+        })
+    {
+        return;
+    }
+    let stop = super::stopwords(&article.language);
+    let terms = |s: &str| {
+        s.split(|c: char| !c.is_alphabetic())
+            .filter(|w| w.chars().nth(2).is_some())
+            .map(str::to_lowercase)
+            .filter(|w| !stop.contains(w.as_str()))
+            .collect::<super::HashSet<_>>()
+    };
+    let (headline, prose) = (terms(&article.title), terms(&prior));
+    let mut subjects = terms(&cue);
+    subjects.retain(|w| headline.contains(w) && prose.contains(w));
+    let mut labels = super::HashSet::new();
+    let mut rows = vec![];
+    let mut open = false;
+    let mut prefix = String::new();
+    for node in panel.descendants() {
+        // A stray note can change the unit or the terms of the quote.
+        // Account for every visible text node except the ancillary links.
+        let Some(item) = ElementRef::wrap(node) else {
+            if node.value().as_text().is_some_and(|s| !s.trim().is_empty())
+                && !node
+                    .ancestors()
+                    .take_while(|n| n.id() != panel.id())
+                    .filter_map(ElementRef::wrap)
+                    .any(|e| caption(e.value().name()) || matches!(e.value().name(), "a" | "li"))
+            {
+                return;
+            }
+            continue;
+        };
+        let tag = item.value().name();
+        if foreign_report(item, url)
+            || ambiguous_inline(item)
+            || caption(tag) && joined_digits(item)
+            || tag != "svg" && blocked(item)
+            || image_label(item)
+        {
+            return;
+        }
+        // Ignore only navigation after a list. A link can also carry a
+        // date, unit, attribution or correction, or wrap a different story.
+        if tag == "a"
+            && (rows.is_empty()
+                || !prefix.is_empty()
+                || item.attr("href").is_none()
+                || !matches!(
+                    words(item).to_ascii_lowercase().as_str(),
+                    "more" | "view more" | "see more" | "read more" | "show more" | "show"
+                ))
+        {
+            return;
+        }
+        if item.id() == heading {
+            open = true;
+        } else if caption(tag) {
+            let line = words(item);
+            if line.is_empty() {
+                continue;
+            }
+            // Never put prices ahead of a selected correction. Keep each
+            // unselected date or group heading with the rows it qualifies.
+            if body.split("\n\n").any(|p| p == line) {
+                open = false;
+            } else if !open || prefix.len() + line.len() > 480 {
+                return;
+            } else {
+                prefix.push_str(&line);
+                prefix.push_str("\n\n");
+            }
+        }
+        if tag != "li" {
+            continue;
+        }
+        let mut fields = item.child_elements();
+        let Some((key, value)) = fields.next().zip(fields.next()) else {
+            return;
+        };
+        if !open
+            || fields.next().is_some()
+            || rows.len() == 24
+            || item
+                .children()
+                .any(|n| n.value().as_text().is_some_and(|s| !s.trim().is_empty()))
+            || item.descendent_elements().any(|e| {
+                !matches!(
+                    e.value().name(),
+                    "li" | "div" | "span" | "sup" | "strong" | "b" | "i" | "img"
+                )
+            })
+        {
+            return;
+        }
+        let (label, amount) = (words(key), words(value));
+        if !label.contains(char::is_numeric)
+            || joined_digits(key)
+            || label.len() > 120
+            || amount.len() > 48
+            || !AMOUNT.is_match(&amount)
+            // A separate currency symbol is fine. Never concatenate
+            // superscript cents or a footnote into the price.
+            || value.text().filter(|s| s.contains(char::is_numeric)).nth(1).is_some()
+            || body.contains(&amount)
+            || terms(&label).is_disjoint(&subjects)
+            || !labels.insert(label.to_lowercase().replace(char::is_whitespace, ""))
+        {
+            return;
+        }
+        rows.push(format!("{prefix}{label} {amount}"));
+        prefix.clear();
+    }
+    if prefix.is_empty() {
+        patch(body, &cue, &rows);
+    }
+}
+
 pub(super) fn restore(doc: &Html, body: &mut String) {
     for lead in doc
         .root_element()

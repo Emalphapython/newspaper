@@ -161,6 +161,51 @@ pub(super) fn matching_report(doc: &Html, name: &str, url: &str) -> ArticleRecor
     })
 }
 
+pub(super) fn confirms_titles(
+    page: &super::layout_recovery::Page,
+    displayed: &str,
+    social: &str,
+    lead: &str,
+) -> bool {
+    !page.url.is_empty()
+        && page.agrees("og:type", true, |v| v == "article")
+        && page.agrees("og:url", true, |v| v == page.url)
+        && page.agrees("og:title", true, |v| v == social)
+        && page.agrees("og:description", true, |v| v == lead)
+        && page.agrees("description", false, |v| v == lead)
+        && page.agrees("access", false, |v| matches!(v, "public" | "free"))
+        && page.permits_recovery()
+        && matches!(
+            matching_article(
+                page.doc,
+                displayed,
+                page.url,
+                "Article",
+                |item, _, addressed| {
+                    // A site-root fragment can identify a schema node. A
+                    // concrete article permalink must agree with this page.
+                    if let Some(id) = item.get("@id") {
+                        let request = url::Url::parse(page.url).ok()?;
+                        let mut target = request.join(id.as_str()?).ok()?;
+                        target.set_fragment(None);
+                        if matches!(target.scheme(), "http" | "https")
+                            && (target.path() != "/" || target.query().is_some())
+                            && !same_article_address(request.as_str(), target.as_str())
+                        {
+                            return None;
+                        }
+                    }
+                    (addressed
+                        && item["isAccessibleForFree"] == true
+                        && item["alternativeHeadline"] == social
+                        && item["description"] == lead)
+                        .then_some(())
+                }
+            ),
+            ArticleRecord::Single(())
+        )
+}
+
 // Check even records that omit the headline. A second timestamped story
 // on the page makes a clock ambiguous. Require an explicit page address.
 pub(super) fn matching_publication(doc: &Html, name: &str, url: &str) -> ArticleRecord<String> {
