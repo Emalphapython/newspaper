@@ -3131,9 +3131,42 @@ fn web_forms_page(form: ElementRef) -> bool {
         && form.child_elements().any(|child| {
             view_state(child)
                 || (child.value().name() == "div"
-                    && named(child, "aspNetHidden")
-                    && child.child_elements().any(view_state))
+                    && child.child_elements().any(view_state)
+                    && (named(child, "aspNetHidden") || legacy_postback_state(form, child)))
         })
+}
+
+// Older Web Forms pages put their postback fields in an unlabelled block.
+// Require the full signature before letting the page's visible prose compete.
+fn legacy_postback_state(form: ElementRef, state: ElementRef) -> bool {
+    if state.attr("class").is_some()
+        || restricted_region(form)
+        || !form
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|p| p.value().name() == "body")
+    {
+        return false;
+    }
+    let mut target = false;
+    let mut argument = false;
+    for field in state.child_elements() {
+        if field.value().name() != "input" || field.attr("type") != Some("hidden") {
+            return false;
+        }
+        match field.attr("name") {
+            Some("__EVENTTARGET") => target = true,
+            Some("__EVENTARGUMENT") => argument = true,
+            _ => {}
+        }
+    }
+    target
+        && argument
+        && state.text().all(|s| s.trim().is_empty())
+        && form
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|node| node.value().name() == "h1")
 }
 
 // Legacy templates sometimes wrap the whole document in an inert form.
