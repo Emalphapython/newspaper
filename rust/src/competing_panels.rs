@@ -256,7 +256,134 @@ pub(super) fn article_tab(
     }
 }
 
-pub(super) fn filter(rows: &mut Vec<Passage>, doc: &scraper::Html) {
+// A heading can open a list of linked headlines with much longer,
+// unlinked summaries. Require separate destinations and a matching
+// thumbnail link in each card, after an independent block of reporting.
+fn clipped_cards(
+    rows: &[Passage],
+    start: usize,
+    doc: &scraper::Html,
+    dates: &std::ops::RangeInclusive<chrono::NaiveDate>,
+) -> Option<usize> {
+    let heading = doc
+        .tree
+        .get(rows.get(start)?.id)
+        .and_then(ElementRef::wrap)?;
+    let list = super::next_element(heading)?;
+    let panel = heading.parent().and_then(ElementRef::wrap)?;
+    let owner = panel.parent().and_then(ElementRef::wrap)?;
+    if heading.value().name() != "h2"
+        || list.value().name() != "ul"
+        || panel.child_elements().next()? != heading
+        || super::next_element(list).is_some()
+        || !owner
+            .child_elements()
+            .take(32)
+            .take_while(|n| *n != panel)
+            .any(|n| n.value().name() == "h1" && !super::hidden_control(n))
+    {
+        return None;
+    }
+    let prose = |p: &Passage| {
+        p.paragraph
+            && p.unlinked
+            && p.score > 0
+            && p.text.len() >= 60
+            && p.groups.get(1) == Some(&owner.id())
+            && doc
+                .tree
+                .get(p.id)
+                .and_then(ElementRef::wrap)
+                .is_some_and(|e| e.value().name() == "p")
+    };
+    rows[..start]
+        .windows(2)
+        .rev()
+        .take(48)
+        .find(|pair| pair[0].groups.first() == pair[1].groups.first() && pair.iter().all(prose))?;
+    let mut paths = std::collections::HashSet::new();
+    let mut count = 0;
+    let mut previous = None;
+    for row in rows[start + 1..]
+        .iter()
+        .take_while(|p| p.groups.contains(&panel.id()))
+    {
+        if row.unlinked || !row.text.ends_with("[…]") || row.body.is_some() || row.article.is_some()
+        {
+            return None;
+        }
+        let item = doc
+            .tree
+            .get(row.id)?
+            .ancestors()
+            .take(3)
+            .filter_map(ElementRef::wrap)
+            .find(|n| n.value().name() == "li")?;
+        if item.parent()?.id() != list.id() || previous.replace(item.id()) == Some(item.id()) {
+            return None;
+        }
+        // A program or speaker list can have thumbnails and venue links
+        // too. Only exclude entries advertising a different calendar date.
+        let date = item
+            .child_elements()
+            .flat_map(|n| n.text())
+            .flat_map(|s| s.split_whitespace())
+            .find_map(super::decks::calendar_date)?;
+        if dates.contains(&date) {
+            return None;
+        }
+        let mut links = item
+            .descendent_elements()
+            .filter(|e| e.value().name() == "a");
+        let headline = links.next()?;
+        let venue = links.next()?;
+        let image = links.last()?;
+        let href = headline.attr("href")?;
+        if venue.attr("href")? == href
+            || image.attr("href")? != href
+            || !image.child_elements().any(|e| e.value().name() == "img")
+            || !image.text().all(|s| s.trim().is_empty())
+            || !headline.text().any(|s| !s.trim().is_empty())
+            || !(href.starts_with('/')
+                || href.starts_with("https://")
+                || href.starts_with("http://"))
+        {
+            return None;
+        }
+        if paths.len() < 3 {
+            paths.insert(href.split(['?', '#']).next()?.trim_end_matches('/'));
+        }
+        count += 1;
+    }
+    (paths.len() >= 3).then_some(count + 1)
+}
+
+pub(super) fn filter(rows: &mut Vec<Passage>, doc: &scraper::Html, url: &str) {
+    // On a roundup those very links may be the news. Only discount a
+    // separate listing when this page is itself one identified event.
+    let event_date = std::cell::LazyCell::new(|| {
+        let e = super::decks::event_record(doc)?;
+        if url.is_empty()
+            || e["url"] != url
+            || e["mainEntityOfPage"]["@id"] != url
+            || e.get("canonicalUrl").is_some_and(|v| v != url)
+        {
+            return None;
+        }
+        let date = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|t| t.date_naive())
+        };
+        let start = date(e["startDate"].as_str()?)?;
+        let end = match e.get("endDate") {
+            Some(end) => {
+                date(end.as_str()?).or_else(|| super::decks::calendar_date(end.as_str()?))?
+            }
+            None => start,
+        };
+        (end >= start).then_some(start..=end)
+    });
     let mut marked = None;
     let mut substantial = false;
     let mut i = 0;
@@ -284,6 +411,21 @@ pub(super) fn filter(rows: &mut Vec<Passage>, doc: &scraper::Html) {
             }
         }
         let teaser = |p: &Passage| p.body.is_none() && !p.unlinked && p.paragraph;
+        if rows[i].paragraph
+            && rows[i].unlinked
+            && rows
+                .get(i + 1)
+                .is_some_and(|r| !r.unlinked && r.text.ends_with("[…]"))
+        {
+            if let Some(n) = event_date
+                .as_ref()
+                .and_then(|dates| clipped_cards(rows, i, doc, dates))
+            {
+                i += n;
+                removed.push(start..i);
+                continue;
+            }
+        }
         if substantial && teaser(&rows[i]) {
             i += 1;
             while i < rows.len()
@@ -561,4 +703,81 @@ pub(super) fn stream_lead(
         }
     }
     ids.is_empty().then(|| lead.clone())
+}
+
+// A timetable can outscore the narrative above it. Keep the explanation
+// when the page description confirms its opening sentence. Use only the
+// visible paragraphs already scored in this article, never metadata as copy.
+pub(super) fn schedule_intro(
+    earlier: &[Passage],
+    winner: ElementRef,
+    owner: super::NodeId,
+    page: &super::layout_recovery::Page<'_>,
+) -> Option<std::collections::HashSet<super::NodeId>> {
+    let list = winner
+        .child_elements()
+        .find(|n| matches!(n.value().name(), "ol" | "ul"))?;
+    list.child_elements()
+        .filter(|li| {
+            li.value().name() == "li" && li.child_elements().any(|n| n.value().name() == "time")
+        })
+        .nth(1)?;
+    let mut visible = earlier
+        .iter()
+        .filter(|p| p.article == Some(owner) && p.score > 0)
+        .peekable();
+    let first = visible.peek()?;
+    let parent = page
+        .doc
+        .tree
+        .get(first.id)?
+        .parent()
+        .and_then(ElementRef::wrap)?;
+    let outer = parent.parent().and_then(ElementRef::wrap)?;
+    let disputed = |n| super::owner_layout::disputed_report(n, page.url);
+    let root = page.doc.root_element();
+    let url = super::embedded::permalink(page.url, super::open_graph(root, "og:url"));
+    if outer.id() != owner
+        || outer.value().name() != "article"
+        || disputed(list)
+        || disputed(outer)
+        || outer.ancestors().filter_map(ElementRef::wrap).any(disputed)
+        || !page.agrees("og:url", false, |s| {
+            super::embedded::permalink(page.url, Some(s)) == s
+        })
+        || !page.agrees("og:description", true, |s| {
+            s.chars().nth(39).is_some()
+                && s.ends_with(super::SENTENCE_ENDS)
+                && first.text.strip_prefix(s).is_some_and(|rest| {
+                    rest.is_empty() || !s.ends_with('.') || rest.starts_with(char::is_whitespace)
+                })
+        })
+        || super::embedded::conflicting_url(root, url)
+    {
+        return None;
+    }
+    let mut group = winner;
+    while group.parent()?.id() != parent.id() {
+        if disputed(group) {
+            return None;
+        }
+        group = group.parent().and_then(ElementRef::wrap)?;
+    }
+    if disputed(parent) || disputed(group) {
+        return None;
+    }
+    let mut selected = std::collections::HashSet::new();
+    for n in parent.child_elements().take_while(|n| *n != group) {
+        let row = visible.next()?;
+        if n.value().name() != "p"
+            || row.id != n.id()
+            || !row.sentence
+            || disputed(n)
+            || n.descendent_elements().any(disputed)
+        {
+            return None;
+        }
+        selected.insert(row.id);
+    }
+    (selected.len() >= 2 && page.permits_recovery()).then_some(selected)
 }

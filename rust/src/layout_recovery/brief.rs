@@ -167,6 +167,97 @@ pub(crate) fn brief_column(
     Some(text)
 }
 
+impl super::Page<'_> {
+    // One reported paragraph can lose to a longer notice directly after
+    // the article. Restore the corroborated paragraph without dropping the
+    // existing output. An unlabeled notice may itself be a correction.
+    pub(crate) fn brief_body(
+        &self,
+        rows: &[Passage],
+        h: ElementRef,
+        title: &str,
+    ) -> Option<(String, Option<String>)> {
+        let article = h
+            .ancestors()
+            .take(2)
+            .filter_map(ElementRef::wrap)
+            .find(|a| crate::named(*a, "article"))?;
+        let panel = crate::next_element(article)?;
+        if rows.len() > 128 || panel.value().name() != "div" || body(panel) {
+            return None;
+        }
+        let note = rows
+            .iter()
+            .find(|p| p.id == panel.id() && !p.paragraph && p.unlinked && p.score > 0)?;
+        let mut columns = article.child_elements().filter(|e| body(*e));
+        let column = columns.next()?;
+        let mut paragraphs = rows
+            .iter()
+            .filter(|p| p.paragraph && p.score > 0)
+            .filter_map(|p| {
+                let n = self.doc.tree.get(p.id).and_then(ElementRef::wrap)?;
+                super::paragraph(n).then_some((p, n))
+            });
+        let (line, node) = paragraphs.next()?;
+        let heading = bounded(h);
+        let tail = title.strip_prefix(&heading)?.trim_start();
+        if columns.next().is_some()
+            || paragraphs.next().is_some()
+            || !line.groups.contains(&column.id())
+            || !line.sentence
+            || !line.unlinked
+            || line.text.len() > 1024
+            || note.text.len() > 2048
+            || note.text.chars().any(char::is_numeric)
+            || heading.chars().nth(5).is_none()
+            || !tail.is_empty() && !tail.starts_with(['_', '|', '-', '–', '—'])
+            || !unlinked(h)
+            || h.ancestors()
+                .chain(node.ancestors())
+                .chain(node.descendants())
+                .filter_map(ElementRef::wrap)
+                .any(|n| {
+                    owner_layout::disputed_report(n, self.url)
+                        || label(n, &["teaser", "summary", "card", "preview"])
+                })
+        {
+            return None;
+        }
+        let key = title_key(&heading);
+        (on_topic(&key, &title_key(&line.text), false)
+            && !on_topic(&key, &title_key(&note.text), true)
+            && super::corroborated_brief(&heading, &key, &line.text, false)
+            && self.agrees("og:title", false, |v| v == heading)
+            && self.agrees("og:type", false, |v| v == "article")
+            && !embedded::conflicting_url(self.doc.root_element(), self.url))
+        .then(|| {
+            // A notice can split the article. Preserve a one-line update
+            // immediately following it in another explicitly marked body.
+            let update = crate::next_element(panel)
+                .filter(|n| body(*n))
+                .and_then(|part| {
+                    let mut children = part.child_elements();
+                    let correction = children.next()?;
+                    if children.next().is_some()
+                        || correction.value().name() != "p"
+                        || correction.child_elements().next().is_some()
+                        || part
+                            .descendants()
+                            .filter_map(ElementRef::wrap)
+                            .any(|n| owner_layout::disputed_report(n, self.url))
+                    {
+                        return None;
+                    }
+                    let content = crate::normalize(&correction.text().collect::<String>());
+                    (content.ends_with(crate::SENTENCE_ENDS)
+                        && content.chars().any(char::is_numeric))
+                    .then_some(content)
+                });
+            (line.text.clone(), update)
+        })
+    }
+}
+
 // An ordinary subheading is not a story boundary. Check the second
 // column against its own headline and against the primary report.
 fn peer_content<'a>(

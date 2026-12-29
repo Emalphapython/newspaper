@@ -282,3 +282,209 @@ pub(crate) fn template_text(doc: &Html, url: &str) -> Option<(String, String)> {
     let text = blocks.join("\n\n");
     (normalize(&text.replace(" | ", " ")) == copy).then_some((text, published))
 }
+
+// A lazy section in a public story may point outside the article. The
+// template only restores the boundaries of an independently published
+// body. Require every word in that body, in order, before changing a deck.
+pub(crate) fn lazy_report(doc: &Html, url: &str, article: &crate::Article) -> Option<String> {
+    let root = doc.root_element();
+    let meta = |name| super::public_copy::unique_meta(root, url, name);
+    if url.is_empty()
+        || meta("og:url")? != url
+        || normalize(meta("og:title")?) != article.title
+        || normalize(meta("og:description")?) != article.text
+        || !crate::layout_recovery::Page::new(doc, url).permits_recovery()
+    {
+        return None;
+    }
+    let super::ArticleRecord::Single(copy) =
+        super::matching_article(doc, &article.title, url, "Article", |item, _, addressed| {
+            if !addressed || super::unpublished_or_restricted(item) {
+                return None;
+            }
+            Some(normalize(item["articleBody"].as_str()?))
+        })
+    else {
+        return None;
+    };
+    let mut headings = root.descendent_elements().filter(|e| {
+        e.value().name() == "h1" && normalize(&e.text().collect::<String>()) == article.title
+    });
+    let h = headings.next()?;
+    // A site header can supply an alternate search title. It cannot
+    // introduce a second, contradictory headline inside the story.
+    let label = |e: ElementRef| normalize(&e.text().collect::<String>());
+    let title = label(
+        root.descendent_elements()
+            .find(|n| n.value().name() == "title")?,
+    );
+    let mut header_alias = false;
+    for other in root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1" && *n != h)
+    {
+        if label(other) != title
+            || !other
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|n| n.value().name() == "header")
+            || other
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|n| matches!(n.value().name(), "main" | "article"))
+        {
+            return None;
+        }
+        header_alias = true;
+    }
+    if !header_alias && !title.contains(&article.title) {
+        return None;
+    }
+    let story = h
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|e| e.value().name() == "article")?;
+    let blocked = |n: ElementRef| {
+        crate::owner_layout::disputed_report(n, url)
+            || super::public_copy::conflicting_attributes(n, url)
+    };
+    // Find the opening paragraph first. This keeps lookup linear even on
+    // pages with thousands of placeholders for other components.
+    let mut openings = root.descendent_elements().filter(|n| {
+        n.value().name() == "p" && {
+            let text = normalize(&n.text().collect::<String>());
+            !text.is_empty() && copy.starts_with(&text)
+        }
+    });
+    let opening = openings.next()?;
+    let column = opening.parent()?;
+    let slot = opening
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|n| n.value().name() == "template")?;
+    let id = slot.attr("id").filter(|id| !id.is_empty())?;
+    let mut refs = root
+        .descendent_elements()
+        .filter(|e| e.attr("data-template") == Some(id));
+    let anchor = refs.next()?;
+    let same_owner = |n: ElementRef| {
+        n.ancestors()
+            .filter_map(ElementRef::wrap)
+            .find(|e| e.value().name() == "article")
+            == Some(story)
+    };
+    if openings.next().is_some()
+        || headings.next().is_some()
+        || refs.next().is_some()
+        || !same_owner(anchor)
+        || root
+            .descendent_elements()
+            .any(|n| n != slot && n.attr("id") == Some(id))
+        || h.ancestors()
+            .chain(anchor.ancestors())
+            .chain(slot.ancestors())
+            .filter_map(ElementRef::wrap)
+            .any(|n| {
+                blocked(n)
+                    || n.value().name() == "template"
+                    || (n.value().name() == "article" && n != story)
+            })
+        || [anchor, h].into_iter().any(blocked)
+        || crate::owner_layout::disputed_slot(slot, url)
+    {
+        return None;
+    }
+    let mut rest = copy.as_str();
+    let mut lines = Vec::new();
+    // Direct prose and lists must agree completely. Skip the contents of
+    // unrelated widgets, never skip a conflicting paragraph in the column.
+    let column = ElementRef::wrap(column)?;
+    if column
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .take_while(|e| *e != slot)
+        .chain(std::iter::once(column))
+        .any(|e| blocked(e) || e.value().name() == "article")
+    {
+        return None;
+    }
+    // A later revision might be outside the matched column. Ignore
+    // short utility labels, but not substantive unaccounted prose or figures.
+    let mut extra = String::new();
+    for n in slot.descendants() {
+        let Some(text) = n.value().as_text().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        if n.ancestors()
+            .take_while(|p| p.id() != slot.id())
+            .filter_map(ElementRef::wrap)
+            .any(|e| {
+                matches!(e.value().name(), "script" | "style" | "a" | "noscript")
+                    || (e.parent() == Some(*column)
+                        && matches!(e.value().name(), "p" | "h2" | "h3" | "h4" | "ul" | "ol"))
+            })
+        {
+            continue;
+        }
+        extra.push_str(text.trim());
+    }
+    if extra.contains(char::is_numeric)
+        || extra.contains(crate::SENTENCE_ENDS)
+        || extra.chars().nth(79).is_some()
+    {
+        return None;
+    }
+    for block in column.child_elements() {
+        let list = matches!(block.value().name(), "ul" | "ol");
+        if !list && !matches!(block.value().name(), "p" | "h2" | "h3" | "h4") {
+            continue;
+        }
+        if blocked(block) {
+            return None;
+        }
+        for p in std::iter::once(block)
+            .filter(|_| !list)
+            .chain(block.child_elements().filter(|_| list))
+        {
+            if list && p.value().name() != "li"
+                || p.descendants().filter_map(ElementRef::wrap).any(|n| {
+                    crate::owner_layout::disputed_report(n, url)
+                        || matches!(
+                            n.value().name(),
+                            "style"
+                                | "script"
+                                | "noscript"
+                                | "template"
+                                | "del"
+                                | "s"
+                                | "div"
+                                | "table"
+                        )
+                })
+            {
+                return None;
+            }
+            // Adjacent numeric spans can represent the old and the new
+            // figure. A flattened record alone cannot disambiguate those.
+            let mut previous_digit = false;
+            for chunk in p.text() {
+                if previous_digit && chunk.starts_with(char::is_numeric) {
+                    return None;
+                }
+                previous_digit = chunk.ends_with(char::is_numeric);
+            }
+            let line = normalize(&crate::text_with_breaks(p));
+            if !line.is_empty() {
+                rest = rest.strip_prefix(&line)?.trim_start();
+                lines.push(line);
+            }
+        }
+    }
+    if !rest.is_empty() || lines.len() < 2 {
+        return None;
+    }
+    if lines.first()? != &article.text {
+        lines.insert(0, article.text.clone());
+    }
+    Some(lines.join("\n\n"))
+}

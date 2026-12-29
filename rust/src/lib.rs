@@ -3220,6 +3220,7 @@ struct Block {
     text: InlineText,
     linked: usize,
     unlinked_bytes: usize,
+    list_continues: bool,
     heading_tag: bool,
     paragraph_tag: bool,
     fragmented: bool,
@@ -3253,6 +3254,7 @@ enum EdgeLabel {
 
 struct Passage {
     chart_row: bool,
+    supporting_list_item: bool,
     article: Option<NodeId>,
     body: Option<NodeId>,
     paragraph: bool,
@@ -3294,9 +3296,15 @@ fn finish(b: &mut Block, parents: &[Block], words: &Words, passages: &mut Vec<Pa
     let supplement = std::mem::take(&mut b.table_text) || b.supplement || b.status;
     let linked = std::mem::take(&mut b.linked);
     let unlinked_bytes = std::mem::take(&mut b.unlinked_bytes);
-    // Indentation outside an anchor is not editorial heading text.
-    let link_heavy =
-        linked > raw.raw().len() / 2 || (b.heading_tag && linked != 0 && unlinked_bytes == 0);
+    // Rank or date plus a link is still an index. Compare text on both
+    // sides without indentation. If prose follows the anchor, keep
+    // ordinary paragraph scoring (the link may identify a company).
+    let list_continues = std::mem::take(&mut b.list_continues);
+    let link_heavy = if b.list_item && !list_continues {
+        linked > unlinked_bytes
+    } else {
+        linked > raw.raw().len() / 2 || (b.heading_tag && linked != 0 && unlinked_bytes == 0)
+    };
     let linked_heading = std::mem::take(&mut b.linked_heading);
     let introduces_quote = std::mem::take(&mut b.introduces_quote);
     let sentence_before_link = std::mem::take(&mut b.sentence_before_link);
@@ -3387,9 +3395,13 @@ fn finish(b: &mut Block, parents: &[Block], words: &Words, passages: &mut Vec<Pa
                 && p.text.contains('｜')
         })
     };
+    let supporting_list_item = link_heavy && list_continues && b.article.is_some() && sentence_end;
     let linked_context = b.status
         || link_heavy
             && (linked_heading || table_paragraph
+            // A linked issuer with a short quoted price can belong to the
+            // selected story. A competing list of offers cannot outscore it.
+            || supporting_list_item
             // An event address can be entirely linked to a map.
             || labeled_map && len <= 180 && text.bytes().any(|b| b.is_ascii_digit())
             || b.paragraph_tag && directory_url(&text)
@@ -3529,6 +3541,7 @@ fn finish(b: &mut Block, parents: &[Block], words: &Words, passages: &mut Vec<Pa
         .position(|group| Some(*group) == b.article)
         .map_or(scoring_levels, |article| (article + 1).min(scoring_levels));
     passages.push(Passage {
+        supporting_list_item,
         chart_row: b.chart_row,
         article: b.article,
         body: b.body,
@@ -6110,6 +6123,16 @@ fn select_body(
     });
     responsive::group(&mut passages, doc);
     let article_page = heading.is_some();
+    // A compact report may consist entirely of linked entities with
+    // figures. Never give those links the power to displace actual prose.
+    if !passages.iter().any(|p| p.score > 0) {
+        for p in passages
+            .iter_mut()
+            .filter(|p| p.supporting_list_item && p.text.contains(char::is_numeric))
+        {
+            p.score = 1;
+        }
+    }
     let mut scores = HashMap::new();
     let mut winner = None;
     let mut high = 0;
@@ -6162,6 +6185,8 @@ fn select_body(
         {
             passages.retain(|p| p.article == Some(owner) && p.groups.contains(&group));
             (group, Some(owner), None)
+        } else if let Some(group) = story_focus::streamed_post(&passages, layout, id, completed) {
+            (group, None, None)
         } else {
             confirmed_story(&passages, doc, id).unwrap_or((id, article, body))
         }
@@ -6638,6 +6663,8 @@ fn select_body(
         split_report::continuation(&passages, doc, owner, heading?, page?.1)
     });
     let continuation = continuation.or_else(|| split_report::sections(&passages, id, layout));
+    let continuation = continuation
+        .or_else(|| split_report::confirmed_sections(&mut passages, id, layout, page?.0));
     let belongs = |p: &Passage| {
         if continuation.as_ref().is_some_and(|set| set.contains(&p.id)) {
             return true;
@@ -6725,10 +6752,10 @@ fn select_body(
                 .take(p.scoring_levels)
                 .any(|group| *group == id)
     };
-    let mut content = passages
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.score > 0 && belongs(p));
+    let mut content = passages.iter().enumerate().filter(|(_, p)| {
+        (p.score > 0 || (p.supporting_list_item && p.article == article && p.groups.contains(&id)))
+            && belongs(p)
+    });
     let Some((first, first_passage)) = content.next() else {
         return String::new();
     };
@@ -6887,6 +6914,12 @@ fn select_body(
                 .take(8)
                 .any(|p| rest.contains(&normalize(&p.text))))
         .then_some(ids)
+    });
+    let opening = opening.or_else(|| {
+        if first < 2 {
+            return None;
+        }
+        competing_panels::schedule_intro(&passages[..first], element(id)?, article?, layout)
     });
     // A listing may split price ranges and model questions across
     // separate blocks. Keep the other block but skip individual cards.
@@ -8539,6 +8572,17 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         return article;
     }
     let mut recovered_publication = None;
+    if !article.text.is_empty()
+        && !article.text.contains('\n')
+        && html.contains("data-template=")
+        && html.contains("</template>")
+        && !*recovery_blocked
+        && !*embedded_blocked
+    {
+        if let Some(text) = embedded::lazy_report(&doc, url, &article) {
+            article.text = text;
+        }
+    }
     if article.text.is_empty() && html.contains("v-slot:default") && !*embedded_blocked {
         if let Some(text) = embedded::default_story(&doc, url) {
             article.text = text;
@@ -8578,6 +8622,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             article.text = text;
         }
     }
+    let mut check_spacing = false;
     if article.text.is_empty() && !*embedded_blocked {
         if let Some((content, publication)) = published_post(&doc)
             .or_else(|| structured_body(&doc, &article.title))
@@ -8595,15 +8640,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             if !article.text.is_empty() {
                 recovered_publication = publication;
             }
-            // Long structured bodies skip the short-summary stream fallback
-            // below. A completed stream can still corroborate lost spacing.
-            if may_stream && !locked && article.text.chars().nth(700).is_some() {
-                if let Some(spaced) =
-                    stream_spacing::restore(&doc, html, url, language, &article.text)
-                {
-                    article.text = spaced;
-                }
-            }
+            check_spacing = may_stream && !locked && !article.text.is_empty();
         } else if !locked && markers.next_data {
             if let Some(body) = embedded::next_post(&doc, url, &article.language) {
                 article.text = body;
@@ -8618,6 +8655,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         && !*embedded_blocked
     {
         if let Some(body) = embedded::article_over_event(&doc, url, &article) {
+            check_spacing = false;
             article.text = body;
         }
     }
@@ -8629,6 +8667,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             &article.text
         };
         if let Some((title, story)) = stream::extract(&doc, html, url, language, previous) {
+            check_spacing = false;
             // Only a completed body can vouch for the streamed headline.
             if title != article.title
                 && open_graph(doc.root_element(), "og:title") == Some(title.as_str())
@@ -8669,6 +8708,13 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             } else {
                 article.text = story;
             }
+        }
+    }
+    // Only re-space a structured body after the ordinary completion
+    // check. Adding spaces earlier can push a summary over its size limit.
+    if check_spacing {
+        if let Some(spaced) = stream_spacing::restore(&doc, html, url, language, &article.text) {
+            article.text = spaced;
         }
     }
     if article.text.is_empty() && markers.ads_branding {
@@ -8843,6 +8889,18 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             {
                 article.text.clear();
             }
+        }
+    }
+    if markers.click_handler
+        && markers.article_body
+        && markers.is_accessible_for_free
+        && !url.is_empty()
+        && !article.text.is_empty()
+        && !*recovery_blocked
+        && !*embedded_blocked
+    {
+        if let Some((at, more)) = embedded::expanded_sections(&doc, url, &article) {
+            article.text.insert_str(at, &more);
         }
     }
     if markers.article_free {
@@ -12547,6 +12605,7 @@ fn parse_page(
                                 text: InlineText::default(),
                                 linked: 0,
                                 unlinked_bytes: 0,
+                                list_continues: false,
                                 heading_tag: heading_tag(tag),
                                 paragraph_tag: fragmented || matches!(tag, "p" | "summary"),
                                 list_item: tag == "li",
@@ -12680,9 +12739,11 @@ fn parse_page(
                                 || n.parent()
                                     .and_then(ElementRef::wrap)
                                     .is_some_and(|e| matches!(e.value().name(), "strong" | "b")));
-                        b.linked += t.len()
+                        b.linked += if b.list_item { t.trim().len() } else { t.len() }
                     } else {
-                        b.unlinked_bytes += t.trim().len()
+                        let part = t.trim();
+                        b.list_continues |= b.list_item && b.linked != 0 && !part.is_empty();
+                        b.unlinked_bytes += part.len()
                     }
                 }
             }
@@ -12924,7 +12985,13 @@ fn parse_page(
     if let [heading] = headings.as_slice() {
         competing_panels::article_tab(&mut passages, doc, *heading, &title, url);
     }
-    competing_panels::filter(&mut passages, doc);
+    let brief = match headings.as_slice() {
+        [h] => layout
+            .brief_body(&passages, *h, &title)
+            .filter(|_| allow_runs() && layout.permits_recovery()),
+        _ => None,
+    };
+    competing_panels::filter(&mut passages, doc, url);
     let mut text = (update_count >= 3)
         .then(|| {
             competing_panels::updates(&passages, doc, url)
@@ -12957,6 +13024,18 @@ fn parse_page(
                 segments,
             )
         });
+    if let Some((lead, update)) = brief {
+        if !text.contains(&lead) {
+            if !text.is_empty() {
+                text.insert_str(0, "\n\n");
+            }
+            text.insert_str(0, &lead);
+        }
+        if let Some(line) = update.filter(|s| !text.contains(s)) {
+            text.push_str("\n\n");
+            text.push_str(&line);
+        }
+    }
     decks::answers(&questions, &mut text, segments);
     decks::restore(
         &headings,

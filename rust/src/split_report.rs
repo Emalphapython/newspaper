@@ -2,7 +2,7 @@
 //! Keep the original selection. Only add visible passages in document order.
 use super::*;
 
-fn excluded_source(n: ElementRef, url: &str) -> bool {
+fn disputed(n: ElementRef, url: &str) -> bool {
     owner_layout::uncertain_source(n, url)
         || owner_layout::comment_markup(n)
         || named(n, "comments")
@@ -10,7 +10,133 @@ fn excluded_source(n: ElementRef, url: &str) -> bool {
         || n.attr("data-href").is_some_and(|v| v != url)
         || n.attr("data-author").is_some()
         || n.attr("role") == Some("heading")
-        || n.value().name() == "a"
+}
+
+fn excluded_source(n: ElementRef, url: &str) -> bool {
+    n.value().name() == "a" || disputed(n, url)
+}
+
+fn fragments(anchor: ElementRef) -> Option<Vec<ElementRef>> {
+    let article = |e: ElementRef| e.value().name() == "article" && named(e, "article-body");
+    if article(anchor) {
+        let parts: Vec<_> = anchor
+            .parent()?
+            .children()
+            .filter_map(ElementRef::wrap)
+            .filter(|e| article(*e))
+            .take(33)
+            .collect();
+        return (2..=32).contains(&parts.len()).then_some(parts);
+    }
+    // Check the winner's immediate children before consulting page metadata.
+    let wrapped_list = |n: ElementRef| {
+        matches!(n.value().name(), "ul" | "ol")
+            && n.child_elements()
+                .next()
+                .and_then(|li| li.child_elements().next())
+                .is_some_and(|e| e.value().name() == "div")
+    };
+    (anchor.value().name() == "div" && anchor.child_elements().take(64).any(wrapped_list))
+        .then(|| vec![anchor])
+}
+
+// An editor may wrap each opening paragraph in an article, or nest list
+// and table entries below the scoring depth. Require the *entire* visible
+// sequence, including the winner, to agree with one canonical report.
+// Only passages retained by the normal visibility pass can be selected.
+pub(super) fn confirmed_sections(
+    rows: &mut [Passage],
+    winner: NodeId,
+    page: &layout_recovery::Page<'_>,
+    heading: ElementRef,
+) -> Option<HashSet<NodeId>> {
+    let anchor = page.doc.tree.get(winner).and_then(ElementRef::wrap)?;
+    let parts = fragments(anchor)?;
+    let title = visible_heading(heading, &HashSet::new());
+    if page.url.is_empty()
+        || rows.len() > 1024
+        || anchor
+            .ancestors()
+            .chain(heading.ancestors())
+            .chain(heading.descendants())
+            .filter_map(ElementRef::wrap)
+            .any(|e| excluded_source(e, page.url))
+        || !page.permits_recovery()
+        || !page.agrees("og:title", true, |s| s == title)
+        || !page.agrees("og:type", true, |s| s == "article")
+        || !page.agrees("og:url", true, |s| {
+            embedded::permalink(page.url, Some(s)) == s
+        })
+    {
+        return None;
+    }
+    let embedded::ArticleRecord::Single(Some(raw)) =
+        embedded::matching_report(page.doc, &title, page.url)
+    else {
+        return None;
+    };
+    // The publisher may supply HTML or plain text with double-escaped
+    // quotation marks. Only normalize the copy used for comparison.
+    let fragment = Html::parse_fragment(&raw);
+    let body =
+        normalize(&fragment.root_element().text().collect::<String>()).replace(r#"\""#, "\"");
+    let mut rest = body.as_str();
+    let mut visible = HashMap::new();
+    for (i, p) in rows.iter().enumerate().filter(|(_, p)| p.paragraph) {
+        if visible.insert(p.id, i).is_some() {
+            return None;
+        }
+    }
+    let mut accepted = HashSet::new();
+    let mut cells = Vec::new();
+    for part in parts {
+        for node in part.descendent_elements() {
+            let tag = node.value().name();
+            // Existing prose can cite sources. Do not admit a linked card
+            // or a new owner inside an otherwise matching section.
+            if disputed(node, page.url)
+                || node != part && matches!(tag, "article" | "h1")
+                || tag == "a" && (part != anchor || part.value().name() != "article")
+            {
+                return None;
+            }
+            if tag != "p" && !heading_tag(tag) {
+                continue;
+            }
+            let i = *visible.get(&node.id())?;
+            let p = &rows[i];
+            rest = rest.trim_start().strip_prefix(&p.text)?;
+            accepted.insert(p.id);
+            let parent = node.parent().and_then(ElementRef::wrap)?;
+            if parent == part {
+                continue;
+            }
+            if part.value().name() != "div" {
+                return None;
+            }
+            if matches!(parent.value().name(), "td" | "th") {
+                let row = parent.parent().and_then(ElementRef::wrap)?;
+                if row.value().name() != "tr" {
+                    return None;
+                }
+                cells.push((i, row.id()));
+            } else if !node
+                .ancestors()
+                .take(4)
+                .take_while(|n| n.id() != winner)
+                .any(|n| n.value().as_element().is_some_and(|e| e.name() == "li"))
+            {
+                return None;
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    for (i, group) in cells {
+        rows[i].prose_group = Some(group);
+    }
+    Some(accepted)
 }
 
 // Two matching groups can divide the score of a single article. Start

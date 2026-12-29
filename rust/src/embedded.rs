@@ -118,11 +118,7 @@ fn article_record<T>(
         .root_element()
         .descendants()
         .filter_map(ElementRef::wrap)
-        .filter(|e| {
-            active_script(*e)
-                && e.attr("type")
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"))
-        })
+        .filter(|e| public_copy::structured_script(*e))
     {
         let Some(json) = script
             .text()
@@ -512,6 +508,8 @@ pub(crate) fn route_post(doc: &Html, url: &str) -> Option<(String, String)> {
     Some((title, post[field].as_str()?.to_owned()))
 }
 
+mod expanded;
+pub(crate) use expanded::expanded_sections;
 mod linked_story;
 mod public_copy;
 pub(crate) use public_copy::{
@@ -519,7 +517,7 @@ pub(crate) use public_copy::{
     structured_script, unique_meta,
 };
 mod public_template;
-pub(crate) use public_template::{default_story, template_text};
+pub(crate) use public_template::{default_story, lazy_report, template_text};
 
 // A headline panel or just the middle of the story may render first.
 // Preserve a visible report in full, even a short correction under its heading.
@@ -1254,10 +1252,12 @@ pub(super) fn disputed_state_with(v: &serde_json::Value, extra_flags: &[&str]) -
             .any(|k| v.get(*k).is_some_and(|x| x != false))
         || v.get("status")
             .is_some_and(|x| x != "published" && x != "publish")
-        || ["@graph", "mainEntity", "hasPart"].iter().any(|k| {
-            v.get(*k)
-                .is_some_and(|item| disputed_state_with(item, extra_flags))
-        })
+        || ["@graph", "mainEntity", "mainEntityOfPage", "hasPart"]
+            .iter()
+            .any(|k| {
+                v.get(*k)
+                    .is_some_and(|item| disputed_state_with(item, extra_flags))
+            })
 }
 
 pub(super) fn disputed_publication(root: ElementRef, url: &str) -> bool {

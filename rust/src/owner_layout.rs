@@ -230,11 +230,33 @@ pub(super) fn uncertain_source(e: ElementRef, url: &str) -> bool {
         || article_conflict(e, url)
 }
 
+// Conflicting ownership and access declarations matter even when
+// the text itself is an exact match for the page metadata.
+pub(super) fn disputed_report(e: ElementRef, url: &str) -> bool {
+    uncertain_source(e, url) || disputed_region(e, url)
+}
+
+// Used for the slot itself, whose tag would otherwise be excluded as
+// inert. Descendants still go through all the ordinary source checks.
+pub(super) fn disputed_slot(e: ElementRef, url: &str) -> bool {
+    conflicting_attributes(e, url) || disputed_region(e, url)
+}
+
+fn disputed_region(e: ElementRef, url: &str) -> bool {
+    comment_markup(e)
+        || ["data-story-url", "data-article-url"]
+            .iter()
+            .any(|key| e.attr(key).is_some_and(|s| s != url))
+}
+
 // An internal publishing ID on the article itself does not contradict
 // its exact headline. Replies, visibility and URL conflicts still matter.
 pub(super) fn article_conflict(e: ElementRef, url: &str) -> bool {
-    super::unrelated_detail(e)
-        || super::story_focus::conflicting_context(e, url)
+    super::unrelated_detail(e) || conflicting_attributes(e, url)
+}
+
+fn conflicting_attributes(e: ElementRef, url: &str) -> bool {
+    super::story_focus::conflicting_context(e, url)
         || matches!(e.value().name(), "dialog" | "details" | "svg")
         || e.value().attrs().any(|(key, value)| match key {
             "style" => {
