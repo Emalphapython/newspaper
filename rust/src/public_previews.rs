@@ -854,8 +854,13 @@ fn inactive(n: ElementRef) -> bool {
 }
 
 fn inactive_control(n: ElementRef) -> bool {
+    control_except_permalink(n, None)
+}
+
+fn control_except_permalink(n: ElementRef, permalink: Option<&str>) -> bool {
     n.value().attrs().any(|(key, value)| match key {
-        "href" | "onclick" | "data-href" | "data-link" | "data-target-url" => true,
+        "href" | "onclick" | "data-href" | "data-target-url" => true,
+        "data-link" => Some(value) != permalink,
         "contenteditable" => value != "false",
         "role" => value.split_ascii_whitespace().any(|word| {
             matches!(
@@ -934,10 +939,41 @@ pub(super) fn subscription_notice(doc: &Html, url: &str, selected: &mut String) 
     }
 }
 
+// A subscription menu may win the text scoring. Only displace it if the
+// selection starts at its heading and every line belongs to this one panel.
+fn offer_only(column: ElementRef, selected: &str) -> bool {
+    let Some(first) = selected.lines().next() else {
+        return false;
+    };
+    column.descendent_elements().any(|panel| {
+        panel.attr("data-nosnippet").is_some()
+            && panel
+                .value()
+                .classes()
+                .any(|c| c == "paywall" || c.ends_with("-paywall"))
+            && !panel.descendent_elements().any(|n| {
+                super::article_body(n)
+                    || n.value().name() == "article"
+                    || named(n, "no-paywall")
+                    || named(n, "non-paywall")
+            })
+            && panel
+                .descendent_elements()
+                .find(|e| super::heading_tag(e.value().name()))
+                .is_some_and(|h| normalize(&h.text().collect::<String>()) == first)
+            && panel
+                .descendent_elements()
+                .filter(|n| n.value().name() == "a" && n.attr("href").is_some())
+                .nth(1)
+                .is_some()
+            && contains_lines(panel, selected)
+    })
+}
+
 // Some subscription articles declare both the public preview and the paid
 // continuation in NewsArticle.hasPart. Only use visible paragraphs from
 // explicitly free regions of the same story. Never read a body from JSON.
-pub(super) fn declared_parts(doc: &Html, url: &str, title: &str) -> Option<String> {
+pub(super) fn declared_parts(doc: &Html, url: &str, title: &str, selected: &str) -> Option<String> {
     use super::{embedded, title_key};
     let root = doc.root_element();
     let mut headings = root
@@ -950,10 +986,12 @@ pub(super) fn declared_parts(doc: &Html, url: &str, title: &str) -> Option<Strin
         .find(|n| n.value().name() == "article")?;
     let segments = HashSet::new();
     let key = title_key(title);
+    let address = embedded::permalink(url, open_graph(root, "og:url"));
     if url.is_empty()
         || key.is_empty()
         || headings.next().is_some()
-        || embedded::conflicting_url(root, url)
+        || (!selected.is_empty() && !offer_only(column, selected))
+        || embedded::conflicting_url_with_alias(root, address, |link| link == url)
         || root
             .descendent_elements()
             .any(|n| n.value().name() == "meta" && access_marker(n))
@@ -964,7 +1002,8 @@ pub(super) fn declared_parts(doc: &Html, url: &str, title: &str) -> Option<Strin
     let mut parts = std::collections::HashMap::new();
     let valid = super::article_declaration(heading, |item| {
         if item["isAccessibleForFree"] != false
-            || item["mainEntityOfPage"]["@id"] != url
+            || item["mainEntityOfPage"]["@id"] != address
+            || item.get("url").is_some_and(|v| v != address)
             || !item["headline"]
                 .as_str()
                 .is_some_and(|h| title_key(&normalize(h)) == key)
@@ -985,10 +1024,7 @@ pub(super) fn declared_parts(doc: &Html, url: &str, title: &str) -> Option<Strin
         }
         // Do not evaluate arbitrary CSS or guess at missing/conflicting parts.
         regions.iter().all(|part| {
-            let Some(class) = part["cssSelector"]
-                .as_str()
-                .and_then(|v| v.strip_prefix('.'))
-            else {
+            let Some(selectors) = part["cssSelector"].as_str() else {
                 return false;
             };
             let Some(free) = part["isAccessibleForFree"].as_bool() else {
@@ -996,22 +1032,39 @@ pub(super) fn declared_parts(doc: &Html, url: &str, title: &str) -> Option<Strin
             };
             part["@type"] == "WebPageElement"
                 && part.as_object().is_some_and(|p| p.len() == 3)
-                && !class.is_empty()
-                && class
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                && parts.insert(class.to_owned(), free).is_none()
+                && selectors.split(',').all(|selector| {
+                    selector.trim().strip_prefix('.').is_some_and(|class| {
+                        !class.is_empty()
+                            && class
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                            && parts.insert(class.to_owned(), free).is_none()
+                    })
+                })
         })
     });
     if valid != Some(true) || !parts.values().any(|free| !free) || !parts.values().any(|free| *free)
     {
         return None;
     }
+    // A self-link on the headline can repeat the canonical path.
+    let page = url::Url::parse(address).ok();
+    let self_path = page
+        .as_ref()
+        .map(|u| &u[url::Position::BeforePath..])
+        .filter(|path| {
+            path.starts_with('/')
+                && !path.starts_with("//")
+                && !root
+                    .descendent_elements()
+                    .any(|e| e.value().name() == "base")
+        });
     let blocked = |n: ElementRef| {
         super::hidden(n, true, &segments, false, false)
             || access_marker(n)
             || super::noneditorial_attributes(n)
-            || (n.value().name() != "a" && inactive_control(n))
+            || (n.value().name() != "a"
+                && control_except_permalink(n, if n == heading { self_path } else { None }))
             || n.value().attrs().any(|(key, value)| match key {
                 "data-status" => value.trim().eq_ignore_ascii_case("unpublished"),
                 "data-published" => value.trim().eq_ignore_ascii_case("false") || value == "0",
@@ -1035,12 +1088,13 @@ pub(super) fn declared_parts(doc: &Html, url: &str, title: &str) -> Option<Strin
     {
         return None;
     }
+    let description = open_graph(root, "og:description").map(normalize);
     let mut lines = Vec::new();
-    for p in column
-        .descendent_elements()
-        .filter(|n| n.value().name() == "p")
-    {
-        let mut free = false;
+    for p in column.descendent_elements().filter(|n| {
+        n.value().name() == "p"
+            || (n.value().name() == "div" && n.attr("itemprop") == Some("description"))
+    }) {
+        let mut free = p.value().classes().any(|c| parts.get(c) == Some(&true));
         let outside = p
             .ancestors()
             .filter_map(ElementRef::wrap)
@@ -1052,11 +1106,11 @@ pub(super) fn declared_parts(doc: &Html, url: &str, title: &str) -> Option<Strin
         if outside
             || !free
             || blocked(p)
-            || p.descendent_elements().any(|n| {
+            || p.descendent_elements().filter(|n| *n != p).any(|n| {
                 blocked(n)
                     || !matches!(
                         n.value().name(),
-                        "p" | "a" | "b" | "i" | "strong" | "em" | "span" | "br"
+                        "a" | "b" | "i" | "strong" | "em" | "span" | "br"
                     )
             })
             || p.text().flat_map(str::chars).nth(39).is_none()
@@ -1064,6 +1118,9 @@ pub(super) fn declared_parts(doc: &Html, url: &str, title: &str) -> Option<Strin
             continue;
         }
         let line = normalize(&p.text().collect::<String>());
+        if p.value().name() == "div" && description.as_ref() != Some(&line) {
+            continue;
+        }
         if !super::notice_only(&line) && !super::interstitial(&line) {
             lines.push(line);
         }

@@ -8448,13 +8448,15 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     }
     // The same page may explicitly identify public and paid regions.
     // Only a declared, visible preview can survive a locked sibling.
-    if article.text.is_empty()
-        && markers.is_accessible_for_free
+    if markers.is_accessible_for_free
+        && (article.text.is_empty() || html.contains("data-nosnippet"))
         && html.contains("cssSelector")
         && html.contains("hasPart")
         && !LOCKED.is_match(html)
     {
-        if let Some(text) = public_previews::declared_parts(&doc, url, &article.title) {
+        if let Some(text) =
+            public_previews::declared_parts(&doc, url, &article.title, &article.text)
+        {
             article.text = text;
             return article;
         }

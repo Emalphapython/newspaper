@@ -206,15 +206,8 @@ pub(super) fn page_article<'a>(
     if matches.next().is_some() {
         return None;
     }
-    // Canonical permalinks can add a path slash. Never trim a query value.
     let declared = open_graph(root, "og:url");
-    let address = declared
-        .filter(|og| {
-            !url.is_empty()
-                && !url.contains(['?', '#'])
-                && (og.strip_suffix('/') == Some(url) || url.strip_suffix('/') == Some(*og))
-        })
-        .unwrap_or(url);
+    let address = embedded::permalink(url, declared);
     let page = std::cell::LazyCell::new(|| url::Url::parse(address).ok());
     let points_here = |a| {
         page.as_ref()
