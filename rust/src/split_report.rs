@@ -2,6 +2,142 @@
 //! Keep the original selection. Only add visible passages in document order.
 use super::*;
 
+fn excluded_source(n: ElementRef, url: &str) -> bool {
+    owner_layout::uncertain_source(n, url)
+        || owner_layout::comment_markup(n)
+        || named(n, "comments")
+        || n.attr("data-story-url").is_some_and(|v| v != url)
+        || n.attr("data-href").is_some_and(|v| v != url)
+        || n.attr("data-author").is_some()
+        || n.attr("role") == Some("heading")
+        || n.value().name() == "a"
+}
+
+// Two matching groups can divide the score of a single article. Start
+// at the winner so ordinary pages need no extra document-wide search.
+pub(super) fn sections(
+    rows: &[Passage],
+    winner: NodeId,
+    page: &layout_recovery::Page<'_>,
+) -> Option<HashSet<NodeId>> {
+    let group = page.doc.tree.get(winner).and_then(ElementRef::wrap)?;
+    if !(4..=128).contains(&rows.len()) || !matches!(group.value().name(), "div" | "section") {
+        return None;
+    }
+    let article = group.parent().and_then(ElementRef::wrap)?;
+    if article.value().name() != "article" {
+        return None;
+    }
+    let mut parts = article.child_elements();
+    let heading = parts.next()?;
+    let left = parts.next()?;
+    let mut right = parts.next()?;
+    if right.value().name() == "aside"
+        || right.value().name() == "div"
+            && (named(right, "advertisement") || visibility_attrs(right).declared_promotion)
+            && right
+                .child_elements()
+                .all(|n| n.value().name() == "span" && n.child_elements().next().is_none())
+    {
+        right = parts.next()?;
+    }
+    if heading.value().name() != "h1"
+        || parts.next().is_some()
+        || left.value().name() != right.value().name()
+        || left.attr("class") != right.attr("class")
+        || ![left, right].contains(&group)
+        || [article, left, right].into_iter().any(|e| {
+            e.children()
+                .any(|n| n.value().as_text().is_some_and(|s| !s.trim().is_empty()))
+        })
+    {
+        return None;
+    }
+
+    // Match every direct paragraph to its visible passage, in document order.
+    let mut visible = rows.iter().filter(|p| p.score > 0);
+    let mut seen = HashSet::new();
+    let mut extra = HashSet::new();
+    for part in [left, right] {
+        // Two otherwise unmarked columns can share any neutral CSS name.
+        // Never infer ownership from a class alone.
+        if part.value().attrs().any(|(key, _)| key != "class") || excluded_source(part, page.url) {
+            return None;
+        }
+        let mut unlinked = false;
+        let mut count = 0;
+        for node in part.child_elements() {
+            let row = visible.next()?;
+            if node.value().name() != "p"
+                || row.id != node.id()
+                || row.article != Some(article.id())
+                || row.body.is_some()
+                || !row.text.ends_with(SENTENCE_ENDS)
+                || row.text.ends_with("...")
+                || row.text.chars().nth(19).is_none()
+                || non_story::standalone(&row.text)
+                || !seen.insert(row.text.as_str())
+                // A reference can link the only figure. Allow plain inline
+                // formatting, but no other ownership, access or ad markup.
+                || node.descendants().filter_map(ElementRef::wrap).any(|n| {
+                    let tag = n.value().name();
+                    !matches!(tag, "p" | "a" | "strong" | "em" | "b" | "i" | "span" | "sup" | "sub")
+                        || n.value().attrs().any(|(key, _)| tag != "a" || key != "href")
+                })
+            {
+                return None;
+            }
+            if part.id() != winner {
+                extra.insert(row.id);
+            }
+            unlinked |= row.unlinked;
+            count += 1;
+        }
+        if count < 2 || !unlinked {
+            return None;
+        }
+    }
+    if visible.next().is_some() {
+        return None;
+    }
+
+    // Require the page title and a unique visible H1. A publisher suffix
+    // is harmless, but a conflicting social declaration is not.
+    let root = page.doc.root_element();
+    let url = page.url;
+    let segments = HashSet::new();
+    let name = visible_heading(heading, &segments);
+    name.chars().nth(11)?;
+    let title = root
+        .child_elements()
+        .find(|e| e.value().name() == "head")?
+        .child_elements()
+        .find(|e| e.value().name() == "title")?;
+    let label = normalize(&title.text().collect::<String>());
+    if !page.matches_heading(&name, &label)
+        || root.descendent_elements().any(|n| match n.value().name() {
+            "h1" => n != heading,
+            "title" => n != title,
+            _ => false,
+        })
+        || heading
+            .ancestors()
+            .chain(heading.descendants())
+            .filter_map(ElementRef::wrap)
+            .any(|e| excluded_source(e, url) || hidden(e, true, &segments, false, false))
+        || embedded::conflicting_url(root, url)
+        || !page.permits_recovery()
+    {
+        return None;
+    }
+    if !page.agrees("og:title", false, |s| s == name)
+        || !page.agrees("og:type", false, |s| s == "article")
+    {
+        return None;
+    }
+    Some(extra)
+}
+
 pub(super) fn continuation(
     rows: &[Passage],
     doc: &Html,
@@ -34,16 +170,7 @@ pub(super) fn continuation(
     {
         return None;
     }
-    let excluded = |n: ElementRef| {
-        owner_layout::uncertain_source(n, url)
-            || owner_layout::comment_markup(n)
-            || named(n, "comments")
-            || n.attr("data-story-url").is_some_and(|v| v != url)
-            || n.attr("data-href").is_some_and(|v| v != url)
-            || n.attr("data-author").is_some()
-            || n.attr("role") == Some("heading")
-            || n.value().name() == "a"
-    };
+    let excluded = |n: ElementRef| excluded_source(n, url);
     if std::iter::once(part)
         .chain(part.ancestors().filter_map(ElementRef::wrap))
         .take_while(|n| *n != lead)

@@ -242,12 +242,19 @@ pub(super) fn article_conflict(e: ElementRef, url: &str) -> bool {
                 text.contains("opacity") || text.contains("content-visibility")
             }
             "data-comment-id" | "data-reply-id" => true,
+            "data-requires-subscription" => {
+                value.trim().eq_ignore_ascii_case("true") || value.trim() == "1"
+            }
+            "data-visible" => value.trim().eq_ignore_ascii_case("false") || value.trim() == "0",
+            "data-publication-status" => ["draft", "private", "deleted", "unpublished"]
+                .iter()
+                .any(|v| value.trim().eq_ignore_ascii_case(v)),
             _ => key.strip_prefix("data-").is_some_and(|state| {
                 state.split(['-', '_']).any(|word| match word {
                     "public" | "accessible" | "published" => !matches!(value, "true" | "1"),
                     "access" | "visibility" => !matches!(value, "free" | "public" | "visible"),
                     "auth" | "login" | "registration" | "hidden" | "private" | "draft"
-                    | "deleted" | "members" => !matches!(value, "false" | "0"),
+                    | "deleted" | "members" | "unpublished" => !matches!(value, "false" | "0"),
                     _ => false,
                 })
             }),
