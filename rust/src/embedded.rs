@@ -860,6 +860,17 @@ pub(crate) fn microdata_body(doc: &Html, html: &str, title: &str, url: &str) -> 
     Some(text)
 }
 
+// Canonical permalinks can add a path slash. Never trim a query value.
+pub(super) fn permalink<'a>(url: &'a str, declared: Option<&'a str>) -> &'a str {
+    declared
+        .filter(|og| {
+            !url.is_empty()
+                && !url.contains(['?', '#'])
+                && (og.strip_suffix('/') == Some(url) || url.strip_suffix('/') == Some(*og))
+        })
+        .unwrap_or(url)
+}
+
 pub(super) fn conflicting_url(root: ElementRef, url: &str) -> bool {
     conflicting_url_with_alias(root, url, |_| false)
 }
