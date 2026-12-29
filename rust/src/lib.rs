@@ -34,6 +34,7 @@ mod render_hint;
 pub use render_hint::{diagnose, should_render, RenderDecision};
 mod report_figures;
 mod report_outline;
+mod split_report;
 mod staged_article;
 mod story_focus;
 mod story_notes;
@@ -6574,6 +6575,10 @@ fn select_body(
             })
             .map(|p| p.id)
             .collect::<HashSet<_>>()
+    });
+    let continuation = continuation.or_else(|| {
+        let owner = preferred.filter(|id| article == Some(*id))?;
+        split_report::continuation(&passages, doc, owner, heading?, page?.1)
     });
     let belongs = |p: &Passage| {
         if continuation.as_ref().is_some_and(|set| set.contains(&p.id)) {
