@@ -519,7 +519,7 @@ pub(crate) use public_copy::{
     structured_script, unique_meta,
 };
 mod public_template;
-pub(crate) use public_template::template_text;
+pub(crate) use public_template::{default_story, template_text};
 
 // React Flight sends either inline HTML or a byte-counted T record, which
 // can span several script tags. Read only a unique published article bound

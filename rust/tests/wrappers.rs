@@ -16,6 +16,8 @@ fn ad_columns_around_the_page_do_not_hide_verified_reporting() {
     for layout in ["vertical-ad-con", "horizontal-ad-container"] {
         let report = page.replace("vertical-ad-con", layout);
         assert_eq!(parse(&report, "en").text, body);
+        let label = report.replace("<main><div ", "<main><div id='ads' ");
+        assert_eq!(parse(&label, "en").text, body);
         let unrelated =
             "The new government announced the election results at a separate event in the capital.";
         for fragment in [
@@ -65,7 +67,7 @@ fn ad_columns_around_the_page_do_not_hide_verified_reporting() {
                 "class=\"article-body\" data-access='members-only'",
             ),
             public.replace("<script ", "<script data-private='true' "),
-            report.replace("<main><div ", "<main><div id='ads' "),
+            report.replace("<main><div ", "<main><div id='ads' data-ad-slot='top' "),
             report.replace("<main><div ", "<main><div data-article-id='other' "),
             report
                 .replace("<main>", "<aside>")
@@ -121,8 +123,19 @@ fn ad_column_layout_contains_main_story() {
         <main><p>The library has opened a new wing for children.</p>
         <div class="inline-ads"><p>Buy these books for your family today.</p></div>
         <p hidden>This paragraph remains hidden.</p></main></div>"#;
+    let body = parse(html, "en").text;
+    assert!(body.starts_with("The library has opened a new wing for children."));
+    assert!(!body.contains("remains hidden"));
     assert_eq!(
-        parse(html, "en").text,
+        body,
+        parse(&html.replace("inline-ads", "insert"), "en").text
+    );
+    let slot = html.replace(
+        "class=\"inline-ads\"",
+        "class=\"inline-ads\" data-ad-slot='inline'",
+    );
+    assert_eq!(
+        parse(&slot, "en").text,
         "The library has opened a new wing for children."
     );
 }
@@ -147,7 +160,16 @@ fn layout_modifiers_do_not_hide_the_story_or_unhide_widgets() {
                 <div class="ads {layout}"><p>Take advantage of the offer today.</p></div>
             </div>"#
         );
-        assert_eq!(parse(&html, "en").text, story, "{layout}");
+        let body = parse(&html, "en").text;
+        assert!(
+            body.starts_with(story) && !body.contains("share this") && !body.contains("new car")
+        );
+        assert_eq!(
+            body,
+            parse(&html.replace("class=\"ads ", "class=\"box "), "en").text
+        );
+        let slot = html.replace("class=\"ads ", "data-ad-slot='offer' class=\"ads ");
+        assert_eq!(parse(&slot, "en").text, story, "{layout}");
     }
 }
 
@@ -187,7 +209,17 @@ fn page_layout_classes_can_describe_widgets_elsewhere() {
             <div class="inline-ads"><p>Get your tickets for the concert today.</p></div>
             <p>{story}</p></main></div>"#
         );
-        assert_eq!(parse(&html, "en").text, story, "{layout}");
+        let body = parse(&html, "en").text;
+        assert!(body.ends_with(story));
+        assert_eq!(
+            body,
+            parse(&html.replace("class=\"inline-ads\"", "class=\"box\""), "en").text
+        );
+        let slot = html.replace(
+            "class=\"inline-ads\"",
+            "class=\"inline-ads\" data-ad-slot='inside'",
+        );
+        assert_eq!(parse(&slot, "en").text, story, "{layout}");
         assert!(
             parse(&html.replace("<div class", "<div hidden class"), "en")
                 .text
@@ -199,13 +231,16 @@ fn page_layout_classes_can_describe_widgets_elsewhere() {
                 .is_empty()
         );
     }
-    for widget in [
-        "ad-layout",
-        "main-body-ad-wrapper",
-        "slot--inline-ads",
-        "footer-wrapper",
-        "promo-has-vertical-ads",
-    ] {
+    for label in ["ad-layout", "main-body-ad-wrapper", "slot--inline-ads"] {
+        let html = format!(r#"<div class="{label}"><p>{story}</p></div>"#);
+        assert_eq!(parse(&html, "en").text, story, "{label}");
+        assert!(
+            parse(&html.replace("<div ", "<div data-ad-slot='slot' "), "en")
+                .text
+                .is_empty()
+        );
+    }
+    for widget in ["footer-wrapper", "promo-has-vertical-ads"] {
         let html = format!(r#"<div class="{widget}"><p>{story}</p></div>"#);
         assert!(parse(&html, "en").text.is_empty(), "{widget}");
     }

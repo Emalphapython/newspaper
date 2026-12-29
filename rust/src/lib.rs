@@ -748,15 +748,15 @@ fn comment_policy(e: ElementRef) -> bool {
 }
 
 // A layout can describe the placement or absence of a widget. Strip only
-// the modifier so that e.g. "promo-with-ads" still matches "promo".
+// the modifier so that e.g. "promo-with-share" still matches "promo".
 static LAYOUT_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)(?:^|[-_])(?:
             (?:no|with|has|have|disable)[-_](?:
-                (?:vertical[-_])?ads?|share(?:[-_](?:float|sticky)(?:[-_]in)?)?
+                share(?:[-_](?:float|sticky)(?:[-_]in)?)?
             )
-            |no-inline-ads|no-breadcrumbs|non-ad-column(?:-[sml])?|layout-footer-gap|main-and-footer-wrapper
-            |social[-_]after[-_]title|ads[-_][1-9]col
+            |no-breadcrumbs|layout-footer-gap|main-and-footer-wrapper
+            |social[-_]after[-_]title
         )$",
     )
     .unwrap()
@@ -870,7 +870,7 @@ fn outside_paywall(e: ElementRef) -> bool {
 
 fn article_declaration(
     e: ElementRef,
-    accepts: impl Fn(&serde_json::Value) -> bool,
+    mut accepts: impl FnMut(&serde_json::Value) -> bool,
 ) -> Option<bool> {
     let root = e.ancestors().filter_map(ElementRef::wrap).last()?;
     let mut matched = false;
@@ -1093,38 +1093,8 @@ fn viewport_height(e: ElementRef, token: &str) -> bool {
 // A dateline outside the layout can prevent the empty-body retry. On the
 // first pass require a distinct story region and sustained prose inside it.
 fn story_column(e: ElementRef, token: &str) -> bool {
-    // The Spanish story wrapper can carry an ad suffix even when its
-    // direct children are the article paragraphs. Keep nested slots filtered.
-    if token == "cuerpo-ad" || (token == "ads-block-content" && named(e, "edittor-content")) {
-        return e.parent().and_then(ElementRef::wrap).is_some_and(|parent| {
-            named(
-                parent,
-                if token == "cuerpo-ad" {
-                    "cuerpo-articulo"
-                } else {
-                    "nd-detail"
-                },
-            )
-        }) && !std::iter::once(e)
-            .chain(e.ancestors().filter_map(ElementRef::wrap))
-            .any(|v| id_or_class(v).any(|class| RESTRICTED.is_match(class)) || named(v, "locked"))
-            && e.child_elements()
-                .filter(|p| {
-                    p.value().name() == "p" && p.text().flat_map(str::chars).nth(79).is_some()
-                })
-                .nth(1)
-                .is_some()
-            && article_access(e, None) != Some(false);
-    }
     let region = match token {
         "social-after-content" if site_setting(e, token) => "entry-content",
-        "floating-ad-container"
-            if e.parent()
-                .and_then(ElementRef::wrap)
-                .is_some_and(|p| named(p, "post-content")) =>
-        {
-            "floating-ad-container"
-        }
         "d-main-social-container"
         | "d-main-social-container--alt"
         | "d-main-social-container--grayscale"
@@ -1133,28 +1103,13 @@ fn story_column(e: ElementRef, token: &str) -> bool {
             "js-content-single-text"
         }
         "has-fixed-share" => "asset-content",
-        "sticky-ads-inbody" => "content-body",
-        "disable-auto-google-ads" => "wysiwyg-content",
         "thb-post-share-container" => "entry-content",
         "@article:min-h-share-rail" => "article-flow",
         "social-embeds-responsive" => "post__content",
-        "col-ad-300" => "post--body",
-        "ecom-ad-content" if named(e, "io-article-body") => "io-article-body",
-        "c-page-sticky-ads" => "article",
         "post-with-sticky-share" => "body-description",
         _ => return false,
     };
-    let elements = || e.descendants().filter_map(ElementRef::wrap);
-    if region == "article" && !elements().any(|h| h.value().name() == "h1") {
-        return false;
-    }
-    let Some(body) = elements().find(|v| {
-        if region == "article" {
-            v.value().name() == "article"
-        } else {
-            named(*v, region)
-        }
-    }) else {
+    let Some(body) = e.descendent_elements().find(|v| named(*v, region)) else {
         return false;
     };
     let article = std::iter::once(body)
@@ -1242,17 +1197,15 @@ fn headline_ticker(e: ElementRef, value: &str) -> bool {
     timestamp && links >= 2
 }
 
-// A layout can name the space reserved for a menu or an ad. Require the
+// A layout can name the space reserved for a menu. Require the
 // adjacent reading column or a top-level wrapper around the page's main.
 // The children and any other noise tokens still go through normal filters.
 fn editorial_columns(e: ElementRef, token: &str) -> bool {
     if e.value().name() != "div" {
         return false;
     }
-    if !matches!(
-        token,
-        "row-column-menu-left" | "ad-cover-content" | "ads_parent" | "close-menu-container"
-    ) || id_or_class(e).any(|v| RESTRICTED.is_match(v))
+    if !matches!(token, "row-column-menu-left" | "close-menu-container")
+        || id_or_class(e).any(|v| RESTRICTED.is_match(v))
         || article_access(e, None) == Some(false)
     {
         return false;
@@ -1281,20 +1234,6 @@ fn editorial_columns(e: ElementRef, token: &str) -> bool {
                     attrs.inert
                         || restricted_region(n)
                         || attrs.access_flag && noneditorial_attributes(n)
-                })
-        }
-        "ad-cover-content" | "ads_parent" => {
-            e.ancestors()
-                .take(2)
-                .filter_map(ElementRef::wrap)
-                .any(|p| p.value().name() == "body")
-                && e.descendants().filter_map(ElementRef::wrap).any(|m| {
-                    m.value().name() == "main"
-                        && !id_or_class(m).any(|v| RESTRICTED.is_match(v))
-                        && m.ancestors().take(3).any(|n| n.id() == e.id())
-                        && m.descendants()
-                            .filter_map(ElementRef::wrap)
-                            .any(|h| h.value().name() == "h1")
                 })
         }
         _ => false,
@@ -1371,6 +1310,50 @@ fn shared_story_column(e: ElementRef) -> bool {
         })
 }
 
+// Retain the access and story-identity checks for the layouts that
+// used to need an exception to the placement filter. A placement name
+// on its own is neither a denial nor permission to ignore one.
+fn publication_conflict(e: ElementRef, denied: &mut Option<bool>) -> bool {
+    id_or_class(e)
+        .filter(|s| s.contains("ad"))
+        .flat_map(str::split_ascii_whitespace)
+        .any(|token| match token {
+            token
+                if token.starts_with("min-[")
+                    && token.contains("]:w-[calc(")
+                    && token.contains("var(--")
+                    && token.split(['-', '_']).any(|s| matches!(s, "ad" | "ads"))
+                    && token.ends_with("))]") =>
+            {
+                match e
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .last()
+                    .and_then(|root| open_graph(root, "og:type"))
+                {
+                    Some("advertisement") => true,
+                    Some("SponsoredArticle") => !sponsored_article(e),
+                    _ => *denied.get_or_insert_with(|| article_access(e, None) == Some(false)),
+                }
+            }
+            // Only this format also accepts the legacy spelling "True".
+            "floating-ad-container" => article_access(e, None) == Some(false),
+            "ad_portal"
+            | "ad-cover-content"
+            | "ads_parent"
+            | "cuerpo-ad"
+            | "ads-block-content"
+            | "sticky-ads-inbody"
+            | "disable-auto-google-ads"
+            | "col-ad-300"
+            | "ecom-ad-content"
+            | "c-page-sticky-ads"
+            | "ads"
+            | "ad" => *denied.get_or_insert_with(|| article_access(e, None) == Some(false)),
+            _ => false,
+        })
+}
+
 // The caller passes a value from id_or_class(e), so each token already
 // belongs to this element. Only class-specific rules need to check its source.
 fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
@@ -1400,12 +1383,14 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
     if headline_ticker(e, value) || hidden_slide_heading(e, value) {
         return true;
     }
-    if value.ends_with("-ad-top-bot")
-        && e.attr("id") == Some(value)
-        && !NOISE.is_match(value.trim_end_matches("-ad-top-bot"))
-        && owner_layout::corroborated_summary(e)
-    {
-        return false;
+    if let Some(prefix) = value.strip_suffix("-ad-top-bot") {
+        if e.attr("id") == Some(value)
+            && named(e, "document_content")
+            && e.descendent_elements()
+                .any(|d| named(d, "document_summary_content"))
+        {
+            return NOISE.is_match(prefix) || !owner_layout::corroborated_summary(e);
+        }
     }
     // Some layout columns house ads alongside an explicit editorial body.
     if value.ends_with("-ads-container")
@@ -1466,7 +1451,7 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             }
             if editorial_columns(e, token)
                 || competing_panels::image_tools(e, token)
-                || inline_ad_layout::editorial(e, token)
+                || inline_ad_layout::sharing_columns(e, token)
             {
                 return false;
             }
@@ -1497,19 +1482,6 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             {
                 return false;
             }
-            // A placement marker can sit on the story paragraph itself.
-            // Require substantial direct text outside the topic link.
-            if token == "ads-detail-center"
-                && e.value().name() == "p"
-                && e.parent()
-                    .and_then(ElementRef::wrap)
-                    .is_some_and(|parent| named(parent, "text-long"))
-                && e.children()
-                    .filter_map(|n| n.value().as_text())
-                    .any(|t| t.trim().chars().nth(59).is_some())
-            {
-                return false;
-            }
             if token == "trt-article-body-wrapper-with-related"
                 && e.child_elements()
                     .any(|child| child.attr("id") == Some("TRT-ARTICLE-BODY-ID"))
@@ -1532,6 +1504,10 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                 return false;
             }
             if (token == "share" && shared_story_column(e))
+                || ((token.contains("menu")
+                    || token == "navigation"
+                    || token.starts_with("footer-"))
+                    && owner_layout::story_layout(e, token))
                 || ((token.ends_with("-menu-page") || token.ends_with("-menu-layout"))
                     && token
                         .split_once("-menu-")
@@ -1558,70 +1534,6 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                 {
                     return false;
                 }
-            }
-            // A sticky ad's end marker can name the entire grid row. Require
-            // a story column and a separate sibling column, never a lone slot.
-            if token.starts_with("stickyend-")
-                && token.contains("-ad-")
-                && e.value().name() == "div"
-                && named(e, "row")
-            {
-                let mut columns = e.child_elements().filter(|node| {
-                    node.attr("class")
-                        .is_some_and(|s| s.split_ascii_whitespace().any(|c| c.starts_with("col-")))
-                });
-                if columns.next().is_some_and(|first| {
-                    first
-                        .descendent_elements()
-                        .any(|node| node.value().name() == "article")
-                }) && columns.next().is_some()
-                {
-                    return false;
-                }
-            }
-            // A mixed text-and-ad column can wrap the whole WordPress story.
-            // Ignore just this layout suffix, never the individual ad slots.
-            if token
-                .strip_suffix("-texto-y-ads")
-                .or_else(|| token.strip_suffix("-text-and-ads"))
-                .is_some_and(|prefix| !prefix.is_empty() && !NOISE.is_match(prefix))
-                && e.value().name() == "div"
-                && e.ancestors()
-                    .filter_map(ElementRef::wrap)
-                    .any(|a| matches!(a.value().name(), "main" | "article"))
-                && e.child_elements().any(|block| {
-                    block
-                        .child_elements()
-                        .filter(|p| {
-                            p.value().name() == "p"
-                                && named(*p, "wp-block-paragraph")
-                                && p.children()
-                                    .filter_map(|n| n.value().as_text())
-                                    .any(|text| text.trim().chars().nth(29).is_some())
-                        })
-                        .nth(2)
-                        .is_some()
-                })
-            {
-                return false;
-            }
-            // An ad display modifier can label the entire article body.
-            // Only ignore that modifier on a prose container. Other flags
-            // and embedded ad slots must still pass normal filtering.
-            if token == "ad-rewarddisp"
-                && e.value().name() == "div"
-                && named(e, "article-body")
-                && e.child_elements()
-                    .filter(|p| {
-                        p.value().name() == "p"
-                            && p.children()
-                                .filter_map(|n| n.value().as_text())
-                                .any(|text| text.trim().chars().nth(29).is_some())
-                    })
-                    .nth(2)
-                    .is_some()
-            {
-                return false;
             }
             if retry && (ad_layout(e, token) || site_setting(e, token)) {
                 return false;
@@ -1745,8 +1657,7 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             if token.starts_with('[') && token.ends_with(']') && token.contains("var(--") {
                 return false;
             }
-            // An ad layout can wrap main content. Require a page landmark
-            // before ignoring ambiguous labels on an actual ad slot.
+            // Page layout names sometimes contain widget labels.
             let contains_tag = |tag: &str| {
                 e.descendants()
                     .filter_map(ElementRef::wrap)
@@ -1768,36 +1679,6 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                     {
                         return false;
                     }
-                    // These label the prose on either side of the slot.
-                    "before-ad" | "after-ad"
-                        if named(e, "prose")
-                            && (contains_tag("p")
-                                || (contains_tag("br")
-                                    && e.parent().and_then(ElementRef::wrap).is_some_and(
-                                        |p| {
-                                            p.child_elements().any(|c| {
-                                                named(c, "prose")
-                                                    && named(
-                                                        c,
-                                                        if token == "before-ad" {
-                                                            "after-ad"
-                                                        } else {
-                                                            "before-ad"
-                                                        },
-                                                    )
-                                            })
-                                        },
-                                    ))) =>
-                    {
-                        return false;
-                    }
-                    "ad-wallpaper-surface"
-                        if e.parent()
-                            .and_then(ElementRef::wrap)
-                            .is_some_and(|p| p.value().name() == "main") =>
-                    {
-                        return !contains_tag("article");
-                    }
                     // A numbered taxonomy term can accompany the WordPress category.
                     _ if token.strip_prefix("social-net-").is_some_and(|id| {
                         !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
@@ -1805,19 +1686,6 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                         && named(e, "category-social-networks") =>
                     {
                         return false;
-                    }
-                    "article-layout-no-top-ad" => {
-                        return !contains_tag("main")
-                            || !e
-                                .descendants()
-                                .filter_map(ElementRef::wrap)
-                                .any(|v| named(v, "article-body-container"))
-                    }
-                    "outer-ad"
-                        if e.child_elements()
-                            .any(|v| v.attr("id") == Some("td-outer-wrap")) =>
-                    {
-                        return !contains_tag("article") || !contains_tag("h1");
                     }
                     "td-transition-content-and-menu" if named(e, "td-content-wrap") => {
                         return !contains_tag("article") || !contains_tag("h1");
@@ -1845,12 +1713,6 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                             .any(|c| c.value().name() == "p" && named(c, "chapter-paragraph"))
                     }
                     "group/header-newsletter" => return !contains_tag("article"),
-                    "category-content-ads" => {
-                        return !contains_tag("h1")
-                            || !e
-                                .child_elements()
-                                .any(|v| named(v, "left-category-content"))
-                    }
                     "rh_wrap_stick_footer" if named(e, "rh_wrap") => {
                         return !contains_tag("article")
                     }
@@ -1884,21 +1746,8 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                 {
                     return !contains_tag("h1") || !(free_article(e) || sponsored_article(e));
                 }
-                if matches!(token, "has-ad-left" | "has-ad-right") {
-                    return !contains_tag("h1") || !contains_tag("main");
-                }
                 if token == "page-header-A-footer" {
                     return !contains_tag("h1") || !contains_tag("article") || !free_article(e);
-                }
-                if token == "single-news-text-ad" {
-                    return !e
-                        .ancestors()
-                        .filter_map(ElementRef::wrap)
-                        .any(|v| v.value().name() == "article")
-                        || !e
-                            .descendants()
-                            .filter_map(ElementRef::wrap)
-                            .any(article_body);
                 }
                 if token == "share-simple" && named(e, "no-share") && named(e, "type-post") {
                     return !contains_tag("h1");
@@ -1952,22 +1801,9 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                                 })
                         });
                 }
-                if token == "ad_portal" && named(e, "main") {
-                    return !contains_tag("article") || !contains_tag("h1") || !free_article(e);
-                }
                 if token == "container-has-navigation" && named(e, "container") {
                     return !e.descendants().filter_map(ElementRef::wrap).any(|v| {
                         named(v, "container-publication")
-                            && v.descendants()
-                                .filter_map(ElementRef::wrap)
-                                .filter(|p| p.value().name() == "p")
-                                .nth(1)
-                                .is_some()
-                    });
-                }
-                if token == "side-ads-wrap" {
-                    return !e.child_elements().any(|v| {
-                        named(v, "type-page-post")
                             && v.descendants()
                                 .filter_map(ElementRef::wrap)
                                 .filter(|p| p.value().name() == "p")
@@ -2014,27 +1850,15 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
                 return !contains_tag("h1");
             }
             if e.value().name() == "div" {
-                if body_placement::is_editorial(e, token) {
-                    return false;
-                }
-                match token {
-                    "gate-ad" => return !contains_tag("main") || !contains_tag("h1"),
-                    "--ad-gate" => return !contains_tag("article") || !contains_tag("h1"),
-                    "video-detail-breadcrumb" => return !contains_tag("main"),
-                    _ => {}
+                if token == "video-detail-breadcrumb" {
+                    return !contains_tag("main");
                 }
                 if let Some(prefix) = token.strip_suffix("--with-breadcrumb") {
                     return NOISE.is_match(prefix) || !contains_tag("main");
                 }
             }
-            if matches!(token, "ad-layout" | "main-body-ad-wrapper") {
-                return !contains_tag("main");
-            }
-            if let Some(prefix) = token.strip_suffix("--inline-ads") {
-                return NOISE.is_match(prefix) || !contains_tag("h1");
-            }
             // This token already matched NOISE. Only a stripped prefix
-            // needs a fresh check (e.g. promo-with-ads vs. story-with-ads).
+            // needs a fresh check (e.g. promo-with-share vs. story-with-share).
             LAYOUT_SUFFIX
                 .find(token)
                 .is_none_or(|m| NOISE.is_match(&token[..m.start()]))
@@ -2599,7 +2423,8 @@ fn restricted_panel(wall: ElementRef) -> Option<NodeId> {
 // attributes together to avoid interning a search key for every condition.
 #[derive(Default, Debug, PartialEq)]
 struct VisibilityAttrs<'a> {
-    ad_slot: bool,
+    declared_promotion: bool,
+    withheld: bool,
     paid_block: bool,
     access_flag: bool,
     faq_module: bool,
@@ -2621,7 +2446,22 @@ fn visibility_attrs(e: ElementRef<'_>) -> VisibilityAttrs<'_> {
         }
         match name.local.as_ref() {
             "class" => attrs.class = Some(value),
-            "data-ad-slot" => attrs.ad_slot = true,
+            "data-ad-slot" => attrs.declared_promotion = true,
+            "data-adserver-slot" if !value.trim().is_empty() => {
+                attrs.declared_promotion |= ad_blocks::sponsored_slot(e)
+            }
+            "data-sponsored" => {
+                attrs.declared_promotion |=
+                    value.trim().eq_ignore_ascii_case("true") || value.trim() == "1";
+            }
+            "data-private" | "data-draft" | "data-deleted" | "data-members-only" => {
+                attrs.withheld |= value.trim().eq_ignore_ascii_case("true") || value.trim() == "1";
+            }
+            "data-status" => {
+                attrs.withheld |= ["private", "draft", "deleted"]
+                    .iter()
+                    .any(|status| value.trim().eq_ignore_ascii_case(status))
+            }
             "data-access" => {
                 attrs.access_flag = true;
                 attrs.paid_block |= denied_access(value);
@@ -2675,7 +2515,9 @@ fn visibility_scan_matches_individual_attribute_lookups() {
     let doc = Html::parse_document(
         r#"<section HIDDEN="false" inert role="dialog" id="paywall" class="panel"
             style="display:none" itemprop="description articleBody" aria-hidden="true" data-module="faq">
-            <span aria-hidden="false" aria-hidden="true" itemprop="articleBodyExtra"></span>
+            <span aria-hidden="false" aria-hidden="true" itemprop="articleBodyExtra" data-private="true"></span>
+            <p data-status=" Draft " data-deleted="false" data-sponsored="TRUE"></p>
+            <p data-ad-slot="4" data-sponsored="0"></p>
             <svg><g xml:id="unrelated" xlink:href="other" /></svg>
             <p data-paid="true" data-access="premium" data-hidden data-role="menu" id="" class="">Text</p>
         </section>"#,
@@ -2692,7 +2534,22 @@ fn visibility_scan_matches_individual_attribute_lookups() {
                 id: e.attr("id"),
                 style: e.attr("style"),
                 role: e.attr("role"),
-                ad_slot: e.attr("data-ad-slot").is_some(),
+                declared_promotion: e.attr("data-ad-slot").is_some()
+                    || e.attr("data-sponsored")
+                        .is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true")),
+                withheld: e.attr("data-status").is_some_and(|v| matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "private" | "draft" | "deleted"
+                )) || [
+                    "data-private",
+                    "data-draft",
+                    "data-deleted",
+                    "data-members-only"
+                ]
+                .iter()
+                .any(|k| e
+                    .attr(k)
+                    .is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))),
                 access_flag: [
                     "data-access",
                     "data-is-premium",
@@ -2900,7 +2757,11 @@ fn hidden_except_svg(
     let attrs = visibility_attrs(e);
     // A page-level subscription flag can surround the public lead, too.
     // Filter individual paid blocks and ad slots before scoring.
-    if attrs.ad_slot
+    if attrs.declared_promotion
+        || attrs.withheld
+        || owner_layout::separate_panel(e, &attrs, !segments.is_empty())
+        || (tag == "article" && (attrs.paid_block || named(e, "related")))
+        || (tag == "p" && attrs.class.is_some_and(|class| owner_layout::print_notice(e, class)))
         // Only a legal or consent dialog is safe to discard solely from
         // its modal identifier. Some readers display a story in a modal.
         || (tag == "div"
@@ -2938,6 +2799,21 @@ fn hidden_except_svg(
     if tag == "figure" && report_figures::supplemental_figure(e) {
         return true;
     }
+    if tag == "article"
+        && e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .take_while(|n| n.value().name() != "main")
+            .any(|a| {
+                a.value().name() == "footer"
+                    || (a.value().name() == "aside" && segments.is_empty())
+                    || (a.value().name() == "form"
+                        && !web_forms_page(a)
+                        && !inert_page_form(a)
+                        && !reading::form(a))
+            })
+    {
+        return true;
+    }
     if tag == "h3" && report_figures::excluded_callout(e) {
         return true;
     }
@@ -2969,6 +2845,27 @@ fn hidden_except_svg(
         return true;
     }
     if tag == "section" && named(e, "shuffle-videos") && named(e, "carousel") {
+        return true;
+    }
+    // These structures have their own ownership and publication checks.
+    // Let their dedicated readers select the public text before any offer
+    // or related story inside the same container can win generic scoring.
+    if tag == "div"
+        && attrs.class.is_some_and(|s| {
+            s.contains("-ad-con") && public_previews::column_grid(e)
+                || !branding
+                    && s.contains("ads-branding")
+                    && e.value().classes().any(|c| BRANDING.is_match(c))
+                    && e.descendent_elements().any(|n| {
+                        n.attr("data-info").is_some_and(|s| s.contains("premium"))
+                            || n.attr("data-e-data-layer-trigger-payload-value")
+                                .is_some_and(|s| s.contains("premium"))
+                            || n.value()
+                                .classes()
+                                .any(|c| c.ends_with("body--access-wall"))
+                    })
+        })
+    {
         return true;
     }
     if tag == "div" && !attrs.article_body && owner_layout::supplement(e, &attrs) {
@@ -3053,10 +2950,10 @@ fn hidden_except_svg(
             }
             if role == "navigation"
                 && tag == "div"
-                && named(e, "site")
+                && (owner_layout::story_layout(e, role) || named(e, "site")
                 && e.descendants()
                     .filter_map(ElementRef::wrap)
-                    .any(|v| v.value().name() == "main" && named(v, "site-main"))
+                    .any(|v| v.value().name() == "main" && named(v, "site-main")))
             {
                 return false;
             }
@@ -8544,10 +8441,28 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             return article;
         }
     }
+    // The same page may explicitly identify public and paid regions.
+    // Only a declared, visible preview can survive a locked sibling.
+    if article.text.is_empty()
+        && markers.is_accessible_for_free
+        && html.contains("cssSelector")
+        && html.contains("hasPart")
+        && !LOCKED.is_match(html)
+    {
+        if let Some(text) = public_previews::declared_parts(&doc, url, &article.title) {
+            article.text = text;
+            return article;
+        }
+    }
     if article.text.is_empty() && locked {
         return article;
     }
     let mut recovered_publication = None;
+    if article.text.is_empty() && html.contains("v-slot:default") && !*embedded_blocked {
+        if let Some(text) = embedded::default_story(&doc, url) {
+            article.text = text;
+        }
+    }
     if article.text.is_empty()
         && html.contains("</template>")
         && html.contains("NewsArticle")
@@ -10679,7 +10594,7 @@ fn notice_only(text: &str) -> bool {
         // A feed's language setting can differ from the actual page.
         const SIGNUP: &str = concat!(
             r"(?:sign up (?:for|to(?: receive)?)|subscribe to|get|join) (?:our |the )?(?:free )?(?:daily |weekly |email )?newsletters?",
-            r"(?: to (?:get|receive) the latest (?:market )?news(?: delivered (?:straight )?to your inbox)?)?",
+            r"(?: to (?:get|receive) (?:the latest (?:market )?news(?: delivered (?:straight )?to your inbox)?|(?:exclusive )?(?:discounts|offers)(?: and [\p{L} ]{1,40})?))?",
             r"|subscribe to receive (?:these )?updates in your inbox(?: every morning)?",
             r"|(?:subscribe|sign up) now",
             r"|abonnieren sie unsere (?:IT-)?newsletter(?: und verpassen sie keine aktuellen nachrichten(?: aus der branche)?)?",
@@ -11978,6 +11893,7 @@ fn parse_page(
     let mut invitation_end = None;
     let mut selected_column = None;
     let mut editor_wall = None;
+    let mut access_denied = None;
     // Maintain list and quote boundaries in traversal order. Walking every
     // ancestor of every new block is quadratic on deeply nested documents.
     let mut groups = Vec::new();
@@ -12097,11 +12013,11 @@ fn parse_page(
                             continue;
                         }
                     }
-                    if hidden(e, in_story, segments, retry, false)
+                    if (tag == "div" && publication_conflict(e, &mut access_denied))
+                        || hidden(e, in_story, segments, retry, false)
+                        || (tag == "p" && (named(e, "copyright-pc") || named(e, "ai_tags_tips")))
                         || (retry
                             && (matches!(tag, "aside" | "footer")
-                                || (tag == "p"
-                                    && (named(e, "copyright-pc") || named(e, "ai_tags_tips")))
                                 || (tag == "form" && !inert_page_form(e) && !reading::form(e))
                                 || reading::withheld(e)
                                 || id_or_class(e)
@@ -12958,7 +12874,14 @@ fn parse_page(
             )
         });
     decks::answers(&questions, &mut text, segments);
-    decks::restore(&headings, &summaries, description, &mut text, segments);
+    decks::restore(
+        &headings,
+        &summaries,
+        description,
+        &title,
+        &mut text,
+        segments,
+    );
     remove_app_pitch(&mut text);
     // Some pages put a channel promotion and a breadcrumb after the
     // ownership disclosure. Keep the disclosure and any resumed reporting.

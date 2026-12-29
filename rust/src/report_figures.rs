@@ -25,8 +25,9 @@ fn blocked(n: ElementRef) -> bool {
 fn supplemental(n: ElementRef) -> bool {
     // Layout classes such as no-sidebar and sidebar__main describe the
     // page, not the role of this element. Match complete tokens only.
-    n.attr("role")
-        .is_some_and(|s| s.eq_ignore_ascii_case("complementary"))
+    super::visibility_attrs(n).declared_promotion
+        || n.attr("role")
+            .is_some_and(|s| s.eq_ignore_ascii_case("complementary"))
         || id_or_class(n)
             .flat_map(str::split_ascii_whitespace)
             .any(|s| {

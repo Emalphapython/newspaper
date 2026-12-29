@@ -22,11 +22,16 @@ fn expanded_methodology_belongs_to_the_heading() {
     let text = parse(&body, "en").text;
     assert!(text.contains(&format!("Methodology\n\n{note}")), "{text}");
     assert_eq!(text.matches(note).count(), 1);
+    let labeled = body.replace(
+        "class='fact collapsableContent'",
+        "class='fact collapsableContent advertisement'",
+    );
+    assert_eq!(parse(&labeled, "en").text, text);
     for bad in [
         body.replace("class='fact collapsableContent'", "hidden"),
         body.replace(
             "class='fact collapsableContent'",
-            "class='fact collapsableContent advertisement'",
+            "class='fact collapsableContent advertisement' data-ad-slot='1'",
         ),
     ] {
         assert!(!parse(&bad, "en").text.contains(note));

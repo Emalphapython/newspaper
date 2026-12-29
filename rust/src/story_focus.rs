@@ -19,6 +19,14 @@ pub(super) fn linked_neighbor(
     if here == there || here.parent() != there.parent() {
         return None;
     }
+    // Withheld paragraphs are deliberately absent from rows. They still
+    // prevent proving that the selected article is a complete replacement.
+    if element(owner)?
+        .descendent_elements()
+        .any(|n| visibility_attrs(n).withheld)
+    {
+        return None;
+    }
     // A marked continuation or another explicitly identified body takes
     // precedence over clues from the section heading.
     if std::iter::once(winner)

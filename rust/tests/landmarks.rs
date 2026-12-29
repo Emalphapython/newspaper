@@ -5,11 +5,17 @@ const END: &str = "Construction will begin on the first day of spring and finish
 fn no_inline_ads_describes_a_layout_without_ads() {
     let h = format!("<div class='story--no-inline-ads'><p>{TEXT}</p></div>");
     assert_eq!(parse(&h, "en").text, TEXT);
-    for class in [
-        "promo--no-inline-ads",
-        "story--no-inline-ads ads",
-        "story--inline-ads",
-    ] {
+    for label in ["story--no-inline-ads ads", "story--inline-ads"] {
+        let labeled = h.replace("story--no-inline-ads", label);
+        assert_eq!(parse(&labeled, "en").text, TEXT);
+        assert!(parse(
+            &labeled.replace("<div ", "<div data-ad-slot='footer' "),
+            "en"
+        )
+        .text
+        .is_empty());
+    }
+    for class in ["promo--no-inline-ads", "related--inline-ads"] {
         assert!(parse(&h.replace("story--no-inline-ads", class), "en")
             .text
             .is_empty());

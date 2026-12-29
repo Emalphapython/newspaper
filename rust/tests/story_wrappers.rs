@@ -34,8 +34,14 @@ fn layout_labels_require_a_story_inside() {
             format!("{FIRST}\n\n{LAST}"),
             "{class}"
         );
+        let plain = format!("<div class='{class}'>{text}</div>");
+        if matches!(class, "article-layout-no-top-ad" | "category-content-ads") {
+            assert_eq!(parse(&plain, "en").text, format!("{FIRST}\n\n{LAST}"));
+        } else {
+            assert!(parse(&plain, "en").text.is_empty());
+        }
         for negative in [
-            format!("<div class='{class}'>{text}</div>"),
+            format!("<div class='{class}' data-ad-slot='top'>{text}</div>"),
             page.replace("class='", "class='promo "),
             page.replace("<p>", "<p hidden>"),
         ] {
@@ -130,6 +136,16 @@ fn publication_shells_keep_navigation_out_of_the_body() {
     ] {
         let page=format!("<main><div class='{shell}'><nav><p>Other publications</p></nav><div class='{region}'><p>{FIRST}</p><p>{LAST}</p></div></div></main>");
         assert_eq!(parse(&page, "en").text, format!("{FIRST}\n\n{LAST}"));
-        assert!(parse(&page.replace(region, "links"), "en").text.is_empty());
+        let other = page.replace(region, "links");
+        if shell == "side-ads-wrap" {
+            assert_eq!(parse(&other, "en").text, format!("{FIRST}\n\n{LAST}"));
+        } else {
+            assert!(parse(&other, "en").text.is_empty());
+        }
+        let links = other.replace(
+            "<div class='links'>",
+            "<div class='links' role='navigation'>",
+        );
+        assert!(parse(&links, "en").text.is_empty());
     }
 }

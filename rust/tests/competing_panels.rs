@@ -30,7 +30,15 @@ fn image_sharing_layout_does_not_hide_main_copy() {
     let copy="新工厂的设备已经安装完成，相关部门表示新项目将在今年年底之前正式投入生产，为当地居民提供更多的就业机会。";
     let html=format!("<div class='js_img_share_area'><div id='main_content'><div><p>{copy}</p><p>公司将进一步加强技术创新，提升产品质量和生产效率，推动产业升级和经济发展。</p></div></div></div>");
     assert!(parse(&html, "zh").text.contains(copy));
-    for bad in ["related", "ad", "share", "footer"] {
+    let labeled = html.replace("js_img_share_area", "js_img_share_area ad");
+    assert_eq!(parse(&labeled, "zh").text, parse(&html, "zh").text);
+    assert!(!parse(
+        &labeled.replacen("<div ", "<div data-ad-slot='first' ", 1),
+        "zh"
+    )
+    .text
+    .contains(copy));
+    for bad in ["related", "share", "footer"] {
         assert!(!parse(
             &html.replace("js_img_share_area", &format!("js_img_share_area {bad}")),
             "zh"

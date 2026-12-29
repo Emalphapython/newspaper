@@ -20,7 +20,12 @@ fn quoted_statement_beyond_the_scoring_depth() {
         format!("{INTRO}\n\n{quote}\n\n{END}")
     );
     let ad = page.replace("<div><div><div>", "<div class='ad'><div><div>");
-    assert_eq!(parse(&ad, "en").text, format!("{INTRO}\n\n{END}"));
+    assert_eq!(
+        parse(&ad, "en").text,
+        format!("{INTRO}\n\n{quote}\n\n{END}")
+    );
+    let slot = ad.replace("class='ad'", "class='ad' data-ad-slot='quote'");
+    assert_eq!(parse(&slot, "en").text, format!("{INTRO}\n\n{END}"));
 }
 
 #[test]

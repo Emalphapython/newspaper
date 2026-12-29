@@ -6,7 +6,14 @@ fn branded_page_shell_is_not_an_ad_slot() {
     let html = format!(
         r#"<div class="site-ads-branding"><div class="site-ads-branding__content"><div class="site-ads-branding__content-inner"><h1>Opening day</h1><main><div data-info="{{&quot;premium&quot;:&quot;free&quot;}}"><p>{first}</p><div class="ad"><p>{first}</p></div><p>{last}</p></div></main></div></div></div>"#
     );
-    assert_eq!(parse(&html, "en").text, format!("{first}\n\n{last}"));
+    let text = parse(&html, "en").text;
+    assert_eq!(
+        text,
+        parse(&html.replace(r#"class="ad""#, r#"class="block""#), "en").text
+    );
+    assert!(text.starts_with(first) && text.ends_with(last));
+    let slot = html.replace(r#"class="ad""#, r#"class="ad" data-ad-slot="brand""#);
+    assert_eq!(parse(&slot, "en").text, format!("{first}\n\n{last}"));
     for blocked in [
         html.replace("<main>", "<section>"),
         html.replace("<main>", "<main hidden>"),

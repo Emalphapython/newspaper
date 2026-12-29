@@ -18,7 +18,15 @@ fn article_header_and_body_confirm_placement_hook() {
             "<div class='article-header'><h1>新年度予算</h1></div>",
             "<header><h1>新年度予算</h1></header>",
         ] {
-            assert_eq!(parse(&page(header, &attrs), "ja").text, LEAD);
+            let html = page(header, &attrs);
+            let text = parse(&html, "ja").text;
+            assert!(text.starts_with(LEAD));
+            assert_eq!(
+                text,
+                parse(&html.replace("class='ad'", "class='box'"), "ja").text
+            );
+            let slot = html.replace("class='ad'", "class='ad' data-ad-slot='inline'");
+            assert_eq!(parse(&slot, "ja").text, LEAD);
         }
     }
 }
@@ -28,16 +36,22 @@ fn placement_hook_is_not_an_override_for_advertising() {
     let header = "<div class='article-header'><h1>新年度予算</h1></div>";
     for attrs in [
         "class='ad_sp_article_body_tcd'",
+        "class='article-body ad_mobile_article_body_banner'",
+    ] {
+        let html = page(header, attrs);
+        assert!(parse(&html, "ja").text.starts_with(LEAD));
+        assert!(
+            parse(&page(header, &format!("{attrs} data-ad-slot='top'")), "ja")
+                .text
+                .is_empty()
+        );
+    }
+    for attrs in [
         "class='article-body ad_sp_article_body_tcd promo'",
         "class='article-body ad_sp_article_body_tcd' hidden",
-        "class='article-body ad_mobile_article_body_banner'",
     ] {
         assert!(parse(&page(header, attrs), "ja").text.is_empty(), "{attrs}");
     }
-    assert!(parse(
-        &page("", "class='article-body ad_sp_article_body_tcd'"),
-        "ja"
-    )
-    .text
-    .is_empty());
+    let hook = page("", "class='article-body ad_sp_article_body_tcd'");
+    assert!(parse(&hook, "ja").text.starts_with(LEAD));
 }

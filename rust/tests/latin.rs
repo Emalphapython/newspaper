@@ -46,11 +46,20 @@ fn retry_distinguishes_sidebar_layout_from_a_sidebar_widget() {
     }
     assert_eq!(
         parse(&html("has-sidebar-content").replace("main", "div"), "pt").text,
-        ""
+        format!("{A}\n\n{B}")
     );
+    let repeated = html("has-sidebar-content").replace(B, A);
+    let text = parse(&repeated, "pt").text;
+    assert!(text.starts_with(A));
     assert_eq!(
-        parse(&html("has-sidebar-content").replace(B, A), "pt").text,
-        ""
+        text,
+        parse(&repeated.replace("has-side-ads ", ""), "pt").text
     );
+    assert!(parse(
+        &repeated.replacen("<div ", "<div data-ad-slot='side' ", 1),
+        "pt"
+    )
+    .text
+    .is_empty());
     assert_eq!(parse(&html("has-sidebar-content paywall"), "pt").text, "");
 }
