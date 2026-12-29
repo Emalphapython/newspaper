@@ -258,29 +258,73 @@ pub(super) fn article_conflict(e: ElementRef, url: &str) -> bool {
 fn conflicting_attributes(e: ElementRef, url: &str) -> bool {
     super::story_focus::conflicting_context(e, url)
         || matches!(e.value().name(), "dialog" | "details" | "svg")
-        || e.value().attrs().any(|(key, value)| match key {
-            "style" => {
-                let text = value.to_ascii_lowercase();
-                text.contains("opacity") || text.contains("content-visibility")
-            }
-            "data-comment-id" | "data-reply-id" => true,
-            "data-requires-subscription" => {
-                value.trim().eq_ignore_ascii_case("true") || value.trim() == "1"
-            }
-            "data-visible" => value.trim().eq_ignore_ascii_case("false") || value.trim() == "0",
-            "data-publication-status" => ["draft", "private", "deleted", "unpublished"]
-                .iter()
-                .any(|v| value.trim().eq_ignore_ascii_case(v)),
-            _ => key.strip_prefix("data-").is_some_and(|state| {
-                state.split(['-', '_']).any(|word| match word {
-                    "public" | "accessible" | "published" => !matches!(value, "true" | "1"),
-                    "access" | "visibility" => !matches!(value, "free" | "public" | "visible"),
-                    "auth" | "login" | "registration" | "hidden" | "private" | "draft"
-                    | "deleted" | "members" | "unpublished" => !matches!(value, "false" | "0"),
-                    _ => false,
-                })
-            }),
+        || e.attr("style").is_some_and(|style| {
+            let text = style.to_ascii_lowercase();
+            text.contains("opacity") || text.contains("content-visibility")
         })
+        || declared_conflict(e)
+}
+
+pub(super) fn declared_conflict(e: ElementRef) -> bool {
+    e.value().attrs().any(|(key, value)| match key {
+        "data-comment-id" | "data-reply-id" => true,
+        "data-requires-subscription" => {
+            value.trim().eq_ignore_ascii_case("true") || value.trim() == "1"
+        }
+        "data-visible" => value.trim().eq_ignore_ascii_case("false") || value.trim() == "0",
+        "data-publication-status" => ["draft", "private", "deleted", "unpublished"]
+            .iter()
+            .any(|v| value.trim().eq_ignore_ascii_case(v)),
+        _ => key.strip_prefix("data-").is_some_and(|state| {
+            state.split(['-', '_']).any(|word| match word {
+                "public" | "accessible" | "published" => !matches!(value, "true" | "1"),
+                "access" | "visibility" => !matches!(value, "free" | "public" | "visible"),
+                "auth" | "login" | "registration" | "hidden" | "private" | "draft" | "deleted"
+                | "members" | "unpublished" => !matches!(value, "false" | "0"),
+                _ => false,
+            })
+        }),
+    })
+}
+
+// A deleted word can be styled in the head or in the editor itself.
+// Check local declarations only for the small region about to be added.
+// Bound both the selector size and the total number of matches attempted.
+pub(super) fn styled_edit(root: ElementRef, region: &[ElementRef]) -> bool {
+    let mut budget = 131072_usize;
+    for sheet in root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "style")
+    {
+        for (selector, rule) in sheet
+            .text()
+            .flat_map(|s| s.split('}'))
+            .filter_map(|r| r.rsplit_once('{'))
+        {
+            if !super::inline_hidden_style(rule)
+                && !rule.to_ascii_lowercase().contains("line-through")
+            {
+                continue;
+            }
+            let mut selector = selector.trim();
+            while let Some(comment) = selector.strip_prefix("/*") {
+                let Some((_, rest)) = comment.split_once("*/") else {
+                    return true;
+                };
+                selector = rest.trim_start();
+            }
+            budget = budget.saturating_sub(region.len());
+            if budget == 0
+                || selector.len() > 512
+                || selector.split_ascii_whitespace().nth(16).is_some()
+                || scraper::Selector::parse(selector)
+                    .is_ok_and(|rule| region.iter().any(|e| rule.matches(e)))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn comment_markup(e: ElementRef) -> bool {

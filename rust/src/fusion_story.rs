@@ -1,6 +1,6 @@
 //! Read the primary story and only the feed it explicitly embeds.
 use super::{
-    embedded::{active_script, conflicting_url, disputed_state},
+    embedded::{active_script, conflicting_url_with_alias, disputed_state},
     normalize, open_graph, owner_layout,
 };
 use scraper::{ElementRef, Html};
@@ -34,10 +34,10 @@ pub(super) fn recover(
     let parsed = url::Url::parse(url).ok()?;
     let mut canonical =
         elements().filter(|e| e.value().name() == "link" && e.attr("rel") == Some("canonical"));
+    let original = canonical.next()?.attr("href")?;
     if parsed.scheme() != "https"
-        || conflicting_url(root, url)
-        || canonical.next()?.attr("href")? != url
         || canonical.next().is_some()
+        || conflicting_url_with_alias(root, url, |href| href == original)
     {
         return None;
     }
@@ -73,6 +73,30 @@ pub(super) fn recover(
     {
         return None;
     }
+    // A syndicated edition can credit the original source as canonical.
+    // Require an explicit cross-reference from the public edition itself.
+    // Never use an alias for a feed, a failed layout or a different URL.
+    if original != url {
+        let origin = url::Url::parse(original).ok()?;
+        if !same_url
+            || story["syndicatedCanonicalUrl"] != original
+            || story["id"] != id
+            || origin.scheme() != "https"
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+            || origin.path().trim_matches('/').is_empty()
+            || origin.host() == parsed.host()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || tail.contains("live-blog-posts")
+        {
+            return None;
+        }
+        return public_continuation(source, &story, &parsed, current, true)
+            .map(|body| (body, None));
+    }
     if tail.contains("live-blog-posts")
         && story["elements"].as_array().is_some_and(|blocks| {
             blocks.iter().all(|b| {
@@ -83,27 +107,15 @@ pub(super) fn recover(
             })
         })
     {
-        let prefix = script
-            .strip_prefix("window.Fusion=window.Fusion||{};")?
-            .split_once("Fusion.globalContent=")?
-            .0;
-        for assignment in prefix.split_terminator(';') {
-            let (key, value) = assignment
-                .trim_start()
-                .strip_prefix("Fusion.")?
-                .split_once('=')?;
-            if !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return None;
-            }
-            serde_json::from_str::<String>(value).ok()?;
-        }
+        active_assignment(script)?;
         return live_coverage(source, &story, &parsed, request, current, tail);
     }
     if !same_url {
         return None;
     }
     if story.get("elements").is_some() {
-        return public_continuation(source, &story, &parsed, current).map(|body| (body, None));
+        return public_continuation(source, &story, &parsed, current, false)
+            .map(|body| (body, None));
     }
     if !allow_failed_layout
         || !current.text.is_empty()
@@ -195,11 +207,37 @@ fn public_story(
     Some(())
 }
 
+fn same_route(config: &Value, path: &str) -> bool {
+    ["uri", "website_url"]
+        .iter()
+        .all(|k| config["query"].get(*k).is_none_or(|s| s == path))
+}
+
+// Only literal site settings may precede a public content assignment.
+fn active_assignment(script: &str) -> Option<()> {
+    let prefix = script
+        .strip_prefix("window.Fusion=window.Fusion||{};")?
+        .split_once("Fusion.globalContent=")?
+        .0;
+    for assignment in prefix.split_terminator(';') {
+        let (key, value) = assignment
+            .trim_start()
+            .strip_prefix("Fusion.")?
+            .split_once('=')?;
+        if !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        serde_json::from_str::<String>(value).ok()?;
+    }
+    Some(())
+}
+
 fn public_continuation(
     source: ElementRef,
     story: &Value,
     url: &url::Url,
     current: &super::Article,
+    syndicated: bool,
 ) -> Option<String> {
     if current.text.is_empty() {
         return None;
@@ -240,9 +278,6 @@ fn public_continuation(
         }
     }
     let body = lines.join("\n\n");
-    if body.len() <= current.text.len() {
-        return None;
-    }
     // Preserve numbers, signs and negation. A subsequence of matching
     // words could turn a fall into a rise or silently change an amount.
     let mut selected = current.text.as_str();
@@ -252,6 +287,20 @@ fn public_continuation(
         }) {
             selected = rest;
         }
+    }
+    if let Some(extra) = credited_tail(source, story, selected, &body) {
+        confirm_preview(source, story, url.as_str(), current, selected, &lines)?;
+        return Some(format!("{}{extra}", current.text));
+    }
+    if syndicated {
+        // Do not repair conflicting words, captions or clipped links across editions.
+        body.strip_prefix(selected)
+            .filter(|s| s.starts_with(char::is_whitespace))?;
+        confirm_preview(source, story, url.as_str(), current, selected, &lines)?;
+        return Some(body);
+    }
+    if body.len() <= current.text.len() {
+        return None;
     }
     // A heavily linked first paragraph can score as navigation. Only
     // restore it when its words are also visible in the article.
@@ -307,6 +356,242 @@ fn public_continuation(
                 && normalize(&p.text().collect::<String>()) == next
         })
         .then_some(body)
+}
+
+// A public article may render its byline separately from the story blocks.
+// Keep the entire visible selection. Append only whole paragraphs after an
+// exact match for the reporting, never a live widget or a rewritten opening.
+fn credited_tail<'a>(
+    source: ElementRef,
+    story: &Value,
+    selected: &str,
+    body: &'a str,
+) -> Option<&'a str> {
+    let (credit, report) = selected.strip_prefix("By ")?.split_once("\n\n")?;
+    let tail = body
+        .strip_prefix(report)
+        .filter(|s| s.starts_with("\n\n"))?;
+    let (name, place) = credit.split_once(" in ").unwrap_or((credit, ""));
+    if name.split_whitespace().nth(1).is_none()
+        || place.split_whitespace().any(|word| {
+            !word.starts_with(char::is_uppercase) || !word.chars().all(char::is_alphabetic)
+        })
+        || report
+            .split("\n\n")
+            .filter(|s| s.chars().nth(49).is_some())
+            .nth(1)
+            .is_none()
+        || super::article_declaration(source, |item| {
+            let author = match item["author"].as_array().map(Vec::as_slice) {
+                Some([person]) => person,
+                _ => &item["author"],
+            };
+            author["@type"] == "Person" && author["name"] == name && !rejected(author)
+        }) != Some(true)
+    {
+        return None;
+    }
+    if rejected(&story["credits"])
+        || story
+            .get("author")
+            .is_some_and(|a| rejected(a) || a["name"] != name)
+    {
+        return None;
+    }
+    if let Some(by) = story["credits"].get("by") {
+        match by.as_array()?.as_slice() {
+            [] => {}
+            [author] if author["name"] == name && !rejected(author) => {}
+            _ => return None,
+        }
+    }
+    Some(tail)
+}
+
+// Cross-edition copy and a separately credited opening need one owner.
+// Match the actual selection, including its punctuation, to that article.
+// An arbitrary caption or hidden word elsewhere cannot complete the proof.
+fn confirm_preview(
+    source: ElementRef,
+    story: &Value,
+    url: &str,
+    current: &super::Article,
+    selected: &str,
+    lines: &[String],
+) -> Option<()> {
+    let script = source.text().next()?;
+    active_assignment(script)?;
+    // A second assignment (including a later edit of an individual
+    // field) makes the first JSON snapshot an unreliable copy.
+    let mut assignments = script.split("Fusion.globalContent").skip(1);
+    assignments.next()?.strip_prefix('=')?;
+    if let Some(rest) = assignments.next() {
+        let config = rest
+            .strip_prefix("Config")?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim_start();
+        if assignments.next().is_some() {
+            return None;
+        }
+        let route = serde_json::Deserializer::from_str(config)
+            .into_iter::<Value>()
+            .next()?
+            .ok()?;
+        if rejected(&route) || !same_route(&route, story["websiteUrl"].as_str()?) {
+            return None;
+        }
+    }
+    let root = source.ancestors().filter_map(ElementRef::wrap).last()?;
+    let restricted = |v: &Value| {
+        [v, &v["additional_properties"], &v["additionalProperties"]]
+            .into_iter()
+            .any(|record| super::embedded::disputed_state_with(record, &["isMembersOnly"]))
+    };
+    let disputed_script = |node: ElementRef| {
+        owner_layout::disputed_slot(node, url)
+            || ["data-story-id", "data-article-id", "data-post-id"]
+                .iter()
+                .any(|k| node.attr(k).is_some_and(|id| story["_id"] != id))
+            || node
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|a| owner_layout::disputed_report(a, url))
+    };
+    if ["website_url", "canonical_url"]
+        .iter()
+        .any(|key| story.get(*key).is_some_and(|u| *u != story["websiteUrl"]))
+        || restricted(story)
+        || story["elements"].as_array()?.iter().any(restricted)
+        || story.get("content_elements").is_some()
+        || disputed_script(source)
+        || root.descendent_elements().any(|e| {
+            super::embedded::structured_script(e)
+                && (disputed_script(e) || e.text().any(|s| s.contains("\"articleBody\"")))
+        })
+        || super::article_declaration(source, |v| {
+            !restricted(v)
+                && v.get("canonicalUrl").is_none_or(|u| u == url)
+                && v["mainEntityOfPage"].get("url").is_none_or(|u| u == url)
+        }) != Some(true)
+    {
+        return None;
+    }
+    let mut titles = root
+        .descendent_elements()
+        .filter(|e| e.value().name() == "h1");
+    let title = titles.next()?;
+    let owner = title
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|e| e.value().name() == "article")?;
+    let text = |e: ElementRef| normalize(&e.text().collect::<String>());
+    let disputed = |row: ElementRef| {
+        std::iter::once(row)
+            .chain(row.ancestors().filter_map(ElementRef::wrap))
+            .any(|n| {
+                owner_layout::disputed_report(n, url)
+                    || (n.value().name() == "article" && n != owner)
+            })
+    };
+    if titles.next().is_some()
+        || owner_layout::linked_heading(title)
+        || disputed(title)
+        || super::visible_heading(title, &Default::default()) != current.title
+        || owner.descendent_elements().any(|n| {
+            // A whole copy can be collapsed by CSS. Explicit access
+            // declarations, withdrawal and hidden inline edits take priority.
+            if n.attr("hidden").is_some()
+                || n.attr("aria-hidden") == Some("true")
+                || super::explicit_denial(n)
+                || owner_layout::declared_conflict(n)
+            {
+                return n.text().any(|s| !s.trim().is_empty());
+            }
+            if !super::noneditorial_attributes(n) {
+                return false;
+            }
+            let withheld = text(n);
+            !withheld.is_empty() && lines.iter().any(|line| withheld.contains(line))
+        })
+    {
+        return None;
+    }
+    if current.text != selected {
+        let caption = current.text.split_once("\n\n")?.0;
+        if caption.split_once(':').is_some_and(|(label, _)| {
+            label.eq_ignore_ascii_case("correction") || label.eq_ignore_ascii_case("retraction")
+        }) || !owner
+            .descendent_elements()
+            .any(|n| n.value().name() == "figcaption" && text(n) == caption && !disputed(n))
+        {
+            return None;
+        }
+    }
+    let mut rows = owner
+        .descendent_elements()
+        .filter(|e| e.value().name() == "p")
+        .peekable();
+    if rows.peek().is_some_and(|e| {
+        e.value().classes().any(|c| super::CAPTION.is_match(c)) && !selected.starts_with(&text(*e))
+    }) {
+        rows.next();
+    }
+    for line in selected.split("\n\n") {
+        let row = rows.next()?;
+        if disputed(row) {
+            return None;
+        }
+        if text(row) == line
+            && (selected != line || lines.first()? == line)
+            && !row
+                .descendent_elements()
+                .skip(1)
+                .any(|e| owner_layout::disputed_report(e, url))
+        {
+            continue;
+        }
+        // A visible, clipped first line is credible only if the complete
+        // paragraph is also present, character for character, at its source.
+        let first = row.child_elements().next()?;
+        if selected != line
+            || !super::named(first, "ellipsis")
+            || text(first) != line
+            || owner_layout::disputed_report(first, url)
+            || text(row) != *lines.first()?
+        {
+            return None;
+        }
+    }
+    // Some public pages carry the remaining report twice. An unmatched
+    // correction or withheld paragraph must never be silently overwritten.
+    if rows.peek().is_none() {
+        return Some(());
+    }
+    if selected != current.text || selected.contains('\n') {
+        return None;
+    }
+    for expected in lines.iter().skip(1) {
+        let row = rows.next()?;
+        if text(row) != *expected
+            || row.descendent_elements().skip(1).any(|e| {
+                owner_layout::disputed_report(e, url) || super::story_focus::ambiguous_inline(e)
+            })
+            || std::iter::once(row)
+                .chain(row.ancestors().filter_map(ElementRef::wrap))
+                .take_while(|e| *e != owner)
+                .any(|e| {
+                    super::story_focus::ambiguous_inline(e)
+                        || owner_layout::comment_markup(e)
+                        || ["data-story-url", "data-article-url", "data-post-url"]
+                            .iter()
+                            .any(|k| e.attr(k).is_some_and(|v| v != url))
+                })
+        {
+            return None;
+        }
+    }
+    rows.next().is_none().then_some(())
 }
 
 // A regional edition can use another path for the same story. Require the
@@ -507,10 +792,7 @@ fn cache_literal(mut tail: &str, path: &str) -> Option<Value> {
         if name == "contentCache" {
             return tail.starts_with(';').then_some(object);
         }
-        if ["uri", "website_url"]
-            .iter()
-            .any(|k| object["query"].get(*k).is_some_and(|s| s != path))
-        {
+        if !same_route(&object, path) {
             return None;
         }
     }

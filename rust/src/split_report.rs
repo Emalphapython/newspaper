@@ -3,10 +3,9 @@
 use super::*;
 
 fn disputed(n: ElementRef, url: &str) -> bool {
-    owner_layout::uncertain_source(n, url)
-        || owner_layout::comment_markup(n)
+    owner_layout::disputed_report(n, url)
         || named(n, "comments")
-        || n.attr("data-story-url").is_some_and(|v| v != url)
+        || n.attr("data-post-url").is_some_and(|v| v != url)
         || n.attr("data-href").is_some_and(|v| v != url)
         || n.attr("data-author").is_some()
         || n.attr("role") == Some("heading")
@@ -139,6 +138,230 @@ pub(super) fn confirmed_sections(
     Some(accepted)
 }
 
+fn loose_text(e: ElementRef) -> bool {
+    e.children()
+        .any(|n| n.value().as_text().is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn prose_column(n: ElementRef, url: &str, marked: bool) -> bool {
+    (!marked || n.value().name() == "section" && n.attr("itemprop") == Some("articleBody"))
+        && n.value()
+            .attrs()
+            .all(|(key, _)| key == "class" || marked && key == "itemprop")
+        && !excluded_source(n, url)
+        && !loose_text(n)
+}
+
+// The headline matcher only handles ordinary article records. A nested
+// body, a non-string body or an earlier permalink can also contradict a join.
+fn disputed_copy(value: &serde_json::Value, title: &str, url: &str) -> bool {
+    let disputed = |v| disputed_copy(v, title, url);
+    let Some(fields) = value.as_object() else {
+        return value
+            .as_array()
+            .is_some_and(|items| items.iter().any(disputed));
+    };
+    let kind = &value["@type"];
+    let article = kind
+        .as_array()
+        .map_or(std::slice::from_ref(kind), Vec::as_slice)
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|s| s.ends_with("Article") || s.ends_with("Posting"));
+    let owner = &value["mainEntityOfPage"];
+    let addresses = [
+        fields.get("url"),
+        fields.get("canonicalUrl"),
+        fields.get("@id"),
+        owner.get("url"),
+        owner.get("@id"),
+        owner.is_string().then_some(owner),
+    ];
+    fields.contains_key("articleBody")
+        || article
+            && (value["headline"]
+                .as_str()
+                .is_none_or(|s| normalize(s) != title)
+                || addresses.into_iter().flatten().any(|v| {
+                    v.as_str()
+                        .is_none_or(|s| !s.starts_with('#') && s.split('#').next() != Some(url))
+                }))
+        || fields.values().any(disputed)
+}
+
+// Repeated articleBody markers can belong to different posts or revisions.
+// Check the wrappers too, including ancestors above the common article.
+fn disputed_pair(article: ElementRef, page: &layout_recovery::Page<'_>, title: &str) -> bool {
+    // Once both columns declare articleBody, a widget, sidebar or
+    // display variant is not evidence of a different author or story.
+    static OTHER_COPY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:^|[-_\s])(?:(?:next|prev(?:ious)?|old(?:er)?|earlier|related|recommended)[-_]?(?:article|post|version|copy|story|card)|",
+            r"superseded|obsolete|deleted|retracted|hidden|invisible|strike(?:through)?|line-through|",
+            r"(?:reader|user)?[-_]?(?:repl(?:y|ies)|comments?))(?:$|[-_\s])"
+        )).unwrap()
+    });
+    // Bound the work of matching local CSS against these short columns.
+    let region: Vec<_> = article
+        .descendent_elements()
+        .chain(article.ancestors().filter_map(ElementRef::wrap))
+        .take(513)
+        .collect();
+    if region.len() > 512
+        || region.iter().any(|&n| {
+            story_focus::ambiguous_inline(n)
+                || n != article && story_focus::foreign_report(n, page.url)
+                || n.attr("role")
+                    .is_some_and(|role| role.eq_ignore_ascii_case("comment"))
+                || n.attr("data-publication-status")
+                    .is_some_and(|v| OTHER_COPY.is_match(v))
+                || id_or_class(n).any(|s| OTHER_COPY.is_match(s))
+        })
+    {
+        return true;
+    }
+    let root = page.doc.root_element();
+    root.descendent_elements()
+        .filter(|e| embedded::structured_script(*e))
+        .any(|n| {
+            n.text().any(|s| {
+                serde_json::from_str(s).map_or(true, |v| disputed_copy(&v, title, page.url))
+            })
+        })
+        || owner_layout::styled_edit(root, &region)
+}
+
+// A layout wrapper around just one declared article body is transparent
+// when its sibling is the other half of the same, identified story.
+// This only admits the passages for scoring. The join below still has to
+// account for every visible paragraph and both sets of facts.
+fn body_column<'a>(column: ElementRef<'a>, url: &str) -> Option<ElementRef<'a>> {
+    let body = if column.value().name() == "div" && prose_column(column, url, false) {
+        let mut children = column.child_elements();
+        let body = children.next()?;
+        if children.next().is_some() {
+            return None;
+        }
+        body
+    } else {
+        column
+    };
+    prose_column(body, url, true).then_some(body)
+}
+
+fn pair<'a>(
+    article: ElementRef<'a>,
+    page: &layout_recovery::Page<'_>,
+) -> Option<(ElementRef<'a>, ElementRef<'a>, String)> {
+    if article.value().name() != "article" {
+        return None;
+    }
+    let mut parts = article.child_elements();
+    let h = parts.next().filter(|h| h.value().name() == "h1")?;
+    let left = parts.next()?;
+    let right = parts.next()?;
+    if parts.next().is_some() || owner_layout::linked_heading(h) || excluded_source(h, page.url) {
+        return None;
+    }
+    let heading = visible_heading(h, &HashSet::new());
+    (!heading.is_empty()
+        && page.agrees("og:title", true, |s| s == heading)
+        && page.agrees("og:url", true, |s| s == page.url)
+        && page.permits_recovery())
+    .then_some((left, right, heading))
+}
+
+pub(super) fn marked_wrapper(e: ElementRef, page: &layout_recovery::Page<'_>) -> bool {
+    if e.value().name() != "div" || !e.child_elements().next().is_some_and(article_body) {
+        return false;
+    }
+    let Some(article) = e.parent().and_then(ElementRef::wrap) else {
+        return false;
+    };
+    let Some((left, right, heading)) = pair(article, page) else {
+        return false;
+    };
+    body_column(left, page.url).is_some()
+        && body_column(right, page.url).is_some()
+        && !disputed_pair(article, page, &heading)
+}
+
+// A longer adjacent post can win the initial score. Prefer the public
+// opening under the matching H1 only when the winner names another story.
+pub(super) fn primary_body(
+    rows: &[Passage],
+    winner: ElementRef,
+    owner: ElementRef,
+    page: &layout_recovery::Page<'_>,
+) -> Option<NodeId> {
+    if winner.value().name() != "section" || !article_body(winner) {
+        return None;
+    }
+    let parent = winner.parent().and_then(ElementRef::wrap)?;
+    let slot = if parent == owner {
+        winner
+    } else if parent.value().name() == "div" && parent.child_elements().count() == 1 {
+        parent
+    } else {
+        return None;
+    };
+    let keys = [
+        "data-story-url",
+        "data-article-url",
+        "data-post-url",
+        "data-href",
+    ];
+    let declared = [slot, winner]
+        .into_iter()
+        .flat_map(|n| keys.into_iter().filter_map(move |k| n.attr(k)));
+    let heading = winner
+        .child_elements()
+        .next()
+        .filter(|n| owner_layout::linked_heading(*n))
+        .and_then(|h| h.descendent_elements().find_map(|e| e.attr("href")));
+    if declared.clone().next().is_none() && heading.is_none() {
+        return None;
+    }
+    let request = url::Url::parse(page.url).ok()?;
+    if !declared.chain(heading).any(|s| {
+        request.join(s).is_ok_and(|dest| {
+            dest.origin() != request.origin()
+                || dest.path().trim_end_matches('/') != request.path().trim_end_matches('/')
+        })
+    }) {
+        return None;
+    }
+    let (left, right, _) = pair(owner, page)?;
+    let first = body_column(left, page.url)?;
+    if slot != right
+        || owner
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|n| disputed(n, page.url))
+        || disputed(owner, page.url)
+        || first.descendent_elements().any(|n| {
+            disputed(n, page.url)
+                || story_focus::ambiguous_inline(n)
+                || heading_tag(n.value().name())
+        })
+        || embedded::conflicting_url(page.doc.root_element(), page.url)
+        || rows
+            .iter()
+            .filter(|p| {
+                p.article == Some(owner.id())
+                    && p.body == Some(first.id())
+                    && p.score > 0
+                    && p.paragraph
+                    && p.unlinked
+            })
+            .nth(1)
+            .is_none()
+    {
+        return None;
+    }
+    Some(first.id())
+}
+
 // Two matching groups can divide the score of a single article. Start
 // at the winner so ordinary pages need no extra document-wide search.
 pub(super) fn sections(
@@ -150,7 +373,16 @@ pub(super) fn sections(
     if !(4..=128).contains(&rows.len()) || !matches!(group.value().name(), "div" | "section") {
         return None;
     }
-    let article = group.parent().and_then(ElementRef::wrap)?;
+    let marked = group.value().name() == "section" && article_body(group);
+    let wrapper =
+        |e: ElementRef| marked && e.value().name() == "div" && prose_column(e, page.url, false);
+    let parent = group.parent().and_then(ElementRef::wrap)?;
+    let slot = if marked && parent.value().name() == "div" {
+        parent
+    } else {
+        group
+    };
+    let article = slot.parent().and_then(ElementRef::wrap)?;
     if article.value().name() != "article" {
         return None;
     }
@@ -158,46 +390,50 @@ pub(super) fn sections(
     let heading = parts.next()?;
     let left = parts.next()?;
     let mut right = parts.next()?;
-    if right.value().name() == "aside"
-        || right.value().name() == "div"
-            && (named(right, "advertisement") || visibility_attrs(right).declared_promotion)
-            && right
-                .child_elements()
-                .all(|n| n.value().name() == "span" && n.child_elements().next().is_none())
+    // Marked bodies can differ in styling. Require adjacency because
+    // even a short aside can correct the figures in the preceding body.
+    if !marked
+        && (right.value().name() == "aside"
+            || right.value().name() == "div"
+                && (named(right, "advertisement") || visibility_attrs(right).declared_promotion)
+                && right
+                    .child_elements()
+                    .all(|n| n.value().name() == "span" && n.child_elements().next().is_none()))
     {
         right = parts.next()?;
     }
     if heading.value().name() != "h1"
         || parts.next().is_some()
-        || left.value().name() != right.value().name()
-        || left.attr("class") != right.attr("class")
-        || ![left, right].contains(&group)
-        || [article, left, right].into_iter().any(|e| {
-            e.children()
-                .any(|n| n.value().as_text().is_some_and(|s| !s.trim().is_empty()))
-        })
+        || !marked
+            && (left.value().name() != right.value().name()
+                || left.attr("class") != right.attr("class"))
+        || ![left, right].contains(&slot)
+        || loose_text(article)
     {
         return None;
     }
 
-    // Match every direct paragraph to its visible passage, in document order.
+    // Match every paragraph to its visible passage, in document order.
     let mut visible = rows.iter().filter(|p| p.score > 0);
     let mut seen = HashSet::new();
     let mut extra = HashSet::new();
-    for part in [left, right] {
-        // Two otherwise unmarked columns can share any neutral CSS name.
-        // Never infer ownership from a class alone.
-        if part.value().attrs().any(|(key, _)| key != "class") || excluded_source(part, page.url) {
+    for column in [left, right] {
+        let part = if marked {
+            body_column(column, page.url)?
+        } else if prose_column(column, page.url, false) {
+            column
+        } else {
             return None;
-        }
+        };
         let mut unlinked = false;
         let mut count = 0;
-        for node in part.child_elements() {
+        let mut paragraph = |node: ElementRef| {
             let row = visible.next()?;
             if node.value().name() != "p"
                 || row.id != node.id()
                 || row.article != Some(article.id())
-                || row.body.is_some()
+                || row.body != marked.then_some(part.id())
+                || marked && (story_focus::joined_digits(node) || !row.unlinked)
                 || !row.text.ends_with(SENTENCE_ENDS)
                 || row.text.ends_with("...")
                 || row.text.chars().nth(19).is_none()
@@ -218,6 +454,14 @@ pub(super) fn sections(
             }
             unlinked |= row.unlinked;
             count += 1;
+            Some(())
+        };
+        for node in part.child_elements() {
+            if wrapper(node) {
+                node.child_elements().try_for_each(&mut paragraph)?;
+            } else {
+                paragraph(node)?;
+            }
         }
         if count < 2 || !unlinked {
             return None;
@@ -258,6 +502,18 @@ pub(super) fn sections(
     }
     if !page.agrees("og:title", false, |s| s == name)
         || !page.agrees("og:type", false, |s| s == "article")
+    {
+        return None;
+    }
+    // Leave declared story text to the existing, stricter matching path.
+    if marked
+        && (!page.agrees("og:url", false, |s| s == url)
+            || !page.agrees("access", false, |s| matches!(s, "free" | "public"))
+            || disputed_pair(article, page, &name)
+            || !matches!(
+                embedded::matching_report(page.doc, &name, url),
+                embedded::ArticleRecord::Missing | embedded::ArticleRecord::Single(None)
+            ))
     {
         return None;
     }

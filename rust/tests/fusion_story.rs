@@ -292,3 +292,216 @@ fn keep_the_preview_on_conflicting_or_restricted_state() {
         assert!(text.contains(INTRO) && !text.contains("3.4%"), "{text}");
     }
 }
+
+fn public_reprint() -> String {
+    public_story()
+        .replace(&format!("href=\"{URL}/\""),"href=\"https://wire.example/markets/earnings\"")
+        .replace(r#""contentCode":"free""#,r#""contentCode":"free","id":"ABCDE12345","syndicatedCanonicalUrl":"https://wire.example/markets/earnings""#)
+}
+
+#[test]
+fn the_canonical_article_can_be_the_declared_original_on_a_different_site() {
+    let page = public_reprint();
+    for url in [URL.to_owned(), format!("{URL}/")] {
+        let parsed = parse_with_url(&page, &url, "en");
+        assert_eq!(parsed.title, "Annual income report");
+        assert_eq!(parsed.text, format!("{INTRO}\n\nAfter inflation\n\n{FACT}"));
+    }
+}
+
+#[test]
+fn an_unconfirmed_reprint_cannot_supply_a_continuation() {
+    let sample = public_reprint();
+    for page in [
+        sample.replace("syndicatedCanonicalUrl", "otherUrl"),
+        sample.replacen("wire.example/markets", "wire.example/business", 1),
+        sample.replace(
+            "https://wire.example/markets/earnings",
+            "https://wire.example/",
+        ),
+        sample.replace(
+            "https://wire.example/markets/earnings",
+            "https://example.org/foreign/report",
+        ),
+        sample.replace(
+            "https://wire.example/markets/earnings",
+            "https://wire.example/markets?other=1",
+        ),
+        sample.replace(
+            "https://wire.example/markets/earnings",
+            "https://user@wire.example/markets/earnings",
+        ),
+        sample.replace(r#""id":"ABCDE12345""#, r#""id":"ZZZZZ12345""#),
+        sample.replace(r#""isPublished":true"#, r#""isPublished":false"#),
+        sample.replace(r#""contentCode":"free""#, r#""contentCode":"premium""#),
+        sample.replace("\"true\"", "\"False\""),
+        sample.replace("<article>", "<article data-private='true'>"),
+        sample.replace("<h1>", "<h1 hidden>"),
+        sample.replace("<h1>", "<h1>Different "),
+        sample.replace("<h1>", "<h1>First story</h1><h1>"),
+        sample.replace("<p>", "<p>No agreement on the latest figures. "),
+        sample.replace(
+            "</article>",
+            "</article><link rel='canonical' href='https://elsewhere.example/report'>",
+        ),
+        sample.replace(
+            r#""id":"ABCDE12345""#,
+            r#""id":"ABCDE12345","isPrivate":true"#,
+        ),
+        sample.replace(r#""type":"header""#, r#""type":"header","isDeleted":true"#),
+    ] {
+        let parsed = parse_with_url(&page, URL, "en");
+        assert!(!parsed.text.contains(FACT), "{page}");
+    }
+    assert!(
+        !parse_with_url(&sample, "https://example.org/news/other", "en")
+            .text
+            .contains(FACT)
+    );
+}
+
+#[test]
+fn a_public_alias_needs_the_same_visible_facts_and_active_source() {
+    let sample = public_reprint();
+    let shown = "The proposed increase was 6 percent, pending a public vote on Thursday.";
+    let hidden = shown.replace("6 percent", "16 percent");
+    let omitted = sample.replace(&format!("<p>{INTRO}</p>"), &format!("<p>{INTRO}</p><p><span class='ellipsis'>The proposed increase was </span><span hidden>1</span>6 percent, pending a public vote on Thursday.</p>"))
+        .replace(r#"{"type":"raw_html""#, &format!(r#"{{"type":"text","content":"{hidden}"}},{{"type":"raw_html""#));
+    for page in [
+        omitted,
+        sample.replace(
+            "<h1>Annual income report",
+            "<h1><a href='/other'>Annual income report</a>",
+        ),
+        sample.replace("<p>", "<p data-story-url='/elsewhere'>"),
+        sample.replace("<p>", "<p data-requires-subscription='true'>"),
+        sample.replace("<p>", "<p itemprop='comment'>"),
+        sample.replace("<p>", "</article><article><p>"),
+        sample
+            .replace("||{};Fusion", "||{};/*;Fusion")
+            .replace("Fusion.cache={};", "Fusion.cache={};*/"),
+        sample.replace(
+            "id=\"fusion-metadata\"",
+            "data-private='true' id=\"fusion-metadata\"",
+        ),
+        sample.replace(
+            "type=\"application/ld+json\"",
+            "data-private='true' type=\"application/ld+json\"",
+        ),
+        sample.replace(
+            r#""@id":"#,
+            r#""url":"https://example.org/another/","@id":"#,
+        ),
+        sample.replace(
+            r#""isPublished":true"#,
+            r#""isPublished":true,"isMembersOnly":true"#,
+        ),
+        sample.replace(
+            "</article>",
+            &format!("<div data-private='true'>{FACT}</div></article>"),
+        ),
+    ] {
+        let parsed = parse_with_url(&page, URL, "en");
+        assert_ne!(page, sample);
+        assert!(!parsed.text.contains(FACT), "{}", parsed.text);
+    }
+}
+
+#[test]
+fn a_public_clipped_lead_must_match_the_entire_first_paragraph() {
+    let lead = format!("{INTRO} Official figures were published on Friday.");
+    let page = public_reprint()
+        .replace(INTRO, &lead)
+        .replace(&format!("<p>{lead}</p>"), &format!("<p><span class='ellipsis'>{INTRO}</span><span style='display:none'> Official figures were published on Friday.</span></p>"));
+    assert_eq!(
+        parse_with_url(&page, URL, "en").text,
+        format!("{lead}\n\nAfter inflation\n\n{FACT}")
+    );
+    let edited = page.replacen("published on Friday", "published on Saturday", 1);
+    assert!(!parse_with_url(&edited, URL, "en").text.contains(FACT));
+}
+
+#[test]
+fn a_different_configured_story_cannot_extend_a_public_reprint() {
+    let sample = public_reprint();
+    for (path, allowed) in [
+        ("/news/ABCDE12345/", true),
+        ("/news/an-older-version", false),
+    ] {
+        let page = sample.replace(
+            "Fusion.cache={}",
+            &format!(r#"Fusion.globalContentConfig={{"query":{{"uri":"{path}"}}}}"#),
+        );
+        assert_ne!(page, sample);
+        let parsed = parse_with_url(&page, URL, "en");
+        assert_eq!(parsed.text.contains(FACT), allowed, "{path}");
+    }
+}
+
+#[test]
+fn a_reprint_cannot_resolve_a_conflicting_amount_revision_or_route() {
+    let template = public_reprint();
+    let amount = "The contractor received $6 million";
+    let extra = " less than the $7 million it requested.";
+    let short = template.replace(INTRO, amount).replace(
+        &format!(r#""content":"{amount}""#),
+        &format!(r#""content":"{amount}{extra}""#),
+    );
+    let hidden_digit = template
+        .replace("After inflation", "The council approved a $16 million bond issue.")
+        .replace("</article>", "<p><a href='/bond'>The council approved a $<span style='display:none'>1</span>6 million bond issue.</a></p></article>");
+    let source = "<script id=\"fusion-metadata\"";
+    for page in [
+        short, hidden_digit,
+        template.replace("Fusion.cache={}", r#"Fusion.globalContentConfig = {"query":{"uri":"/other"}}"#),
+        template.replace("Fusion.cache={}", r#"Fusion.globalContentConfig={};Fusion.globalContentConfig={"query":{"uri":"/other"}}"#),
+        template.replace("Daily headlines from the capital and the regions.", "Correction: The report was withdrawn and its figures are invalid."),
+        template.replace(source, &format!("<section data-deleted='true'>{source}")),
+        template.replace(source, &format!("<section data-article-url='/other'>{source}")),
+        template.replace(source, &format!("{source} data-article-id='OTHER00000'")),
+        template.replace(r#""@type":"NewsArticle""#,r#""@type":"NewsArticle","articleBody":"A correction withdrew the estimates for September.""#),
+        template.replace(r#""type":"story""#, r#""type":"story","additional_properties":{"isMembersOnly":true}"#),
+    ] {
+        assert_ne!(page, template);
+        let body = parse_with_url(&page, URL, "en").text;
+        assert!(!body.contains(FACT), "{body}");
+    }
+}
+
+#[test]
+fn explicit_denials_apply_to_all_tags_that_carry_public_preview_text() {
+    let sample = public_reprint();
+    for attr in [
+        "data-deleted='true'",
+        "data-private='true'",
+        "data-paywall='true'",
+        "class='subscriber-only'",
+    ] {
+        let page = sample.replace(
+            "</article>",
+            &format!("<span {attr}>{FACT}</span></article>"),
+        );
+        let text = parse_with_url(&page, URL, "en").text;
+        assert!(!text.contains(FACT), "{attr} {text}");
+    }
+}
+
+#[test]
+fn a_deleted_or_foreign_duplicate_does_not_confirm_a_public_continuation() {
+    let page = public_reprint().replace("<figure><figcaption>Daily headlines from the capital and the regions.</figcaption></figure>", "");
+    let tail =
+        format!("<p style='display:none'>After inflation</p><p style='display:none'>{FACT}</p>");
+    let with = |copy: &str| page.replace("</article>", &format!("{copy}</article>"));
+    for region in [
+        format!("<del>{tail}</del>"),
+        format!("<div data-article-url='/other'>{tail}</div>"),
+        format!("<div style='text-decoration:line-through'>{tail}</div>"),
+        tail.replace("<p ", "<p data-story-url='/other' "),
+    ] {
+        assert_eq!(parse_with_url(&with(&region), URL, "en").text, INTRO);
+    }
+    assert_eq!(
+        parse_with_url(&with(&tail), URL, "en").text,
+        format!("{INTRO}\n\nAfter inflation\n\n{FACT}")
+    );
+}
