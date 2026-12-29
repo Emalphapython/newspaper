@@ -37,6 +37,18 @@ fn plain_streamed_paragraphs() {
         r#"<script>self.__next_f.push([1,"12:T{size},\u0026lt;p\u0026gt;{LEAD}\u0026lt;/p\u0026gt;\u0026lt;p\u0026gt;{MORE}\u0026lt;/p\u0026gt;"])</script><script>self.__next_f.push([1,"a:{{\"newsData\":{{\"n_head\":\"{TITLE}\",\"n_details\":\"$12\"}}}}"])</script>"#
     ));
     assert_eq!(parse(&html, "en").text, format!("{LEAD}\n\n{MORE}"));
+    // A second reader must not rescue rejected records by ignoring their
+    // publication status or the article identifier.
+    for extra in [
+        r#"\"n_status\":0,"#,
+        r#"\"isPrivate\":true,"#,
+        r#"\"deleted_at\":\"2026-01-01\","#,
+        r#"\"n_id\":789,"#,
+    ] {
+        let rejected = html.replace(r#"\"n_head\":"#, &format!(r#"{extra}\"n_head\":"#));
+        assert_ne!(html, rejected);
+        assert!(!parse(&rejected, "en").text.contains(MORE), "{extra}");
+    }
     assert!(!parse(&html.replace("n_head", "other"), "en")
         .text
         .contains(MORE));

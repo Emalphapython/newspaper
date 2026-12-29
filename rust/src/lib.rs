@@ -8554,24 +8554,9 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             }
         }
     }
-    // A headline feed may render before the selected story. Replace only
-    // short lines with no matching opening, never a visible prose article.
-    if !article.text.is_empty()
-        && markers.n_details
-        && article
-            .text
-            .lines()
-            .all(|line| line.chars().nth(130).is_none())
-        && !*recovery_blocked
-        && !*embedded_blocked
-    {
-        if let Some((content, _)) = embedded::flight_article(&doc, html, url, false) {
-            let text = public_body(&content, &article.language);
-            if open_graph(doc.root_element(), "og:description").is_some_and(|lead| {
-                lead.chars().count() >= 40 && text.starts_with(lead) && !article.text.contains(lead)
-            }) {
-                article.text = text;
-            }
+    if !article.text.is_empty() && markers.n_details && !*recovery_blocked && !*embedded_blocked {
+        if let Some(text) = embedded::complete_report(&doc, html, url, &article) {
+            article.text = text;
         }
     }
     if article.text.is_empty() && !*embedded_blocked {
