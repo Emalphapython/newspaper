@@ -1,8 +1,8 @@
 //! Rejoin short dates with already selected events in a two-column chronology.
 //! Never let a list of dates choose the article or affect its publication date.
 use super::{
-    layout_recovery::Page, normalize, owner_layout, story_focus, ElementRef, Html, LazyLock,
-    Passage, Regex, SENTENCE_ENDS,
+    layout_recovery::Page, normalize, owner_layout, ElementRef, Html, LazyLock, Passage, Regex,
+    SENTENCE_ENDS,
 };
 use chrono::{Month, NaiveDate};
 
@@ -65,40 +65,6 @@ fn plain(n: ElementRef) -> Option<String> {
     (text.len() <= 1024 && runs.next().is_none()).then(|| normalize(text))
 }
 
-fn disputed(n: ElementRef, url: &str) -> bool {
-    static OTHER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)(?:^|[-_\s])(?:stale|archived?|deleted|withdrawn|old|superseded|expired|",
-            r"removed|correction|outdated|unrelated|sidebar|sponsored)(?:$|[-_\s])"
-        ))
-        .unwrap()
-    });
-    static MASK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)clip|filter|overflow\s*:|position|transparent|transform|text-indent|",
-            r"\border\s*:|reverse|font(?:-size)?\s*:\s*0|#[a-f0-9]{6}00\b"
-        ))
-        .unwrap()
-    });
-    owner_layout::disputed_report(n, url)
-        || story_focus::ambiguous_inline(n)
-        || n.attr("aria-label").is_some()
-        || n.attr("itemprop") == Some("relatedLink")
-        || matches!(
-            n.attr("role"),
-            Some("feed" | "comment" | "tabpanel" | "article")
-        )
-        || n.attr("data-url").is_some_and(|v| v != url)
-        || n.attr("data-post-url").is_some_and(|v| v != url)
-        || n.attr("data-href").is_some()
-        || n.attr("data-sponsor").is_some()
-        || n.attr("style").is_some_and(|s| MASK.is_match(s))
-        || super::id_or_class(n).any(|s| super::NOISE.is_match(s) || OTHER.is_match(s))
-        || n.value()
-            .attrs()
-            .any(|(k, v)| k.starts_with("data-") && (OTHER.is_match(k) || OTHER.is_match(v)))
-}
-
 // Only complete uninterrupted runs in the selected body are eligible.
 // No sorting, new scoring evidence, or text from another article.
 pub(super) fn restore(
@@ -107,8 +73,6 @@ pub(super) fn restore(
     body: &mut String,
     allowed: &dyn Fn() -> bool,
 ) -> Option<()> {
-    static GENERATED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i):(?:before|after)\b[^{]*\{[^{}]*\bcontent\s*:").unwrap());
     let root = page.doc.root_element();
     let rows: Vec<_> = grid.child_elements().take(65).collect();
     let loose = |e: ElementRef| {
@@ -192,8 +156,8 @@ pub(super) fn restore(
         let h = section
             .descendent_elements()
             .find(|e| super::heading_tag(e.value().name()))?;
-        if disputed(section, page.url)
-            || disputed(h, page.url)
+        if owner_layout::disputed_row(section, page.url)
+            || owner_layout::disputed_row(h, page.url)
             || !before.ends_with(&format!("{}\n\n", plain(h)?))
         {
             return None;
@@ -207,16 +171,16 @@ pub(super) fn restore(
         return None;
     }
     region.extend(grid.ancestors().filter_map(ElementRef::wrap));
-    if region.iter().any(|n| disputed(*n, page.url))
+    if region
+        .iter()
+        .any(|n| owner_layout::disputed_row(*n, page.url))
         || root
             .descendent_elements()
             .filter(|n| n.value().name() == "article")
             .nth(1)
             .is_some()
         || owner_layout::styled_edit(root, &region)
-        || root
-            .descendent_elements()
-            .any(|n| n.value().name() == "style" && n.text().any(|s| GENERATED.is_match(s)))
+        || owner_layout::generated_labels(root)
     {
         return None;
     }

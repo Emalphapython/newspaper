@@ -1,5 +1,5 @@
 //! Distinguish page furniture from the document it surrounds.
-use super::{normalize, open_graph};
+use super::{normalize, open_graph, LazyLock, Regex};
 use scraper::ElementRef;
 
 // Distinguish a whole-page layout from the controls it contains. Require
@@ -287,6 +287,64 @@ pub(super) fn declared_conflict(e: ElementRef) -> bool {
     })
 }
 
+// A date or measured value removed from its original layout must
+// still describe the current, public version of the report.
+pub(super) fn disputed_row(n: ElementRef, url: &str) -> bool {
+    disputed_data(n, url)
+        || super::id_or_class(n).any(|s| super::NOISE.is_match(s))
+        || n.attr("style")
+            .is_some_and(|s| s.to_ascii_lowercase().contains("position"))
+}
+
+// An isolated price next to a named company is not sufficient evidence
+// of ownership. The caller must match the caption and the signed value.
+pub(super) fn disputed_data(n: ElementRef, url: &str) -> bool {
+    static OTHER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:^|[-_\s])(?:stale|archived?|deleted|withdrawn|old|superseded|expired|",
+            r"removed|correction|outdated|unrelated|sidebar|sponsored)(?:$|[-_\s])"
+        ))
+        .unwrap()
+    });
+    disputed_report(n, url)
+        || super::story_focus::ambiguous_inline(n)
+        || n.attr("aria-label").is_some()
+        || n.attr("itemprop") == Some("relatedLink")
+        || matches!(
+            n.attr("role"),
+            Some("feed" | "comment" | "tabpanel" | "article")
+        )
+        || n.attr("data-url").is_some_and(|v| v != url)
+        || n.attr("data-post-url").is_some_and(|v| v != url)
+        || n.attr("data-href").is_some()
+        || n.attr("data-sponsor").is_some()
+        || n.attr("style").is_some_and(masked)
+        || super::id_or_class(n).any(|s| OTHER.is_match(s))
+        || n.value()
+            .attrs()
+            .any(|(k, v)| k.starts_with("data-") && (OTHER.is_match(k) || OTHER.is_match(v)))
+}
+
+fn masked(style: &str) -> bool {
+    static MASK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)clip|filter|overflow\s*:|transparent|transform|text-indent|",
+            r"\border\s*:|reverse|#[a-f0-9]{6}00\b|",
+            r"font(?:-size)?\s*:\s*0(?:\.0+)?(?:px|em|rem|%)?(?:[\s;!]|$)"
+        ))
+        .unwrap()
+    });
+    MASK.is_match(style)
+}
+
+// A sign, unit or date can be supplied by CSS and absent from the DOM.
+pub(super) fn generated_labels(root: ElementRef) -> bool {
+    static GENERATED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i):(?:before|after)\b[^{]*\{[^{}]*\bcontent\s*:").unwrap());
+    root.descendent_elements()
+        .any(|n| n.value().name() == "style" && n.text().any(|s| GENERATED.is_match(s)))
+}
+
 // A deleted word can be styled in the head or in the editor itself.
 // Check local declarations only for the small region about to be added.
 // Bound both the selector size and the total number of matches attempted.
@@ -319,6 +377,151 @@ pub(super) fn styled_edit(root: ElementRef, region: &[ElementRef]) -> bool {
                 || selector.split_ascii_whitespace().nth(16).is_some()
                 || scraper::Selector::parse(selector)
                     .is_ok_and(|rule| region.iter().any(|e| rule.matches(e)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// A measured figure can be changed by superscript or a generated sign.
+// A public preview may be suppressed by a late stylesheet. Do not require
+// every selector in the stylesheet to apply to the proposed text.
+enum Region {
+    Measurement,
+    Header,
+}
+
+pub(super) fn styled_header(root: ElementRef, region: &[ElementRef]) -> bool {
+    uncertain_display(root, region, Region::Header)
+}
+
+pub(super) fn styled_measurement(root: ElementRef, region: &[ElementRef]) -> bool {
+    uncertain_display(root, region, Region::Measurement)
+}
+
+fn obscured(style: &str) -> bool {
+    // A theme can declare its entire palette on :root. A transparent
+    // background or an unused custom property does not hide the text.
+    let lower = style.to_ascii_lowercase();
+    lower.split(';').any(|declaration| {
+        let Some((name, value)) = declaration.split_once(':') else {
+            return false;
+        };
+        let v = value.trim().trim_end_matches("!important").trim_end();
+        match name.trim() {
+            "opacity" | "scale" => !matches!(v, "1" | "1.0" | "100%"),
+            "visibility" => v == "collapse" || v.starts_with("var("),
+            "display" => v.starts_with("var("),
+            "content-visibility" => !matches!(v, "visible" | "auto"),
+            "left" | "right" | "top" | "bottom" | "inset" => v.starts_with('-'),
+            "vertical-align" => !matches!(
+                v,
+                "middle" | "top" | "bottom" | "baseline" | "inherit" | "initial"
+            ),
+            "transform" | "filter" | "clip-path" => !matches!(v, "none" | "initial"),
+            "overflow" | "overflow-y" => matches!(v, "hidden" | "clip"),
+            "color" if v.starts_with('#') && v.len() == 5 => v.ends_with('0'),
+            "color" if v.starts_with("rgba(") || v.starts_with("hsla(") => v
+                .trim_end_matches(')')
+                .rsplit([',', '/'])
+                .next()
+                .is_some_and(|alpha| alpha.trim().trim_end_matches('%').parse::<f64>() == Ok(0.)),
+            "color" | "font" | "font-size" | "order" | "text-indent" | "clip"
+            | "flex-direction" => masked(declaration),
+            _ => false,
+        }
+    })
+}
+
+// A pseudo-class the selector parser doesn't support (e.g. :hover)
+// must not suppress other, independent members of a comma-separated list.
+fn affects(selector: &str, region: &[ElementRef], generated: bool) -> bool {
+    static PSEUDO: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)::?(?:before|after)\b").unwrap());
+    let selector = selector.trim().trim_start_matches('&').trim_start();
+    let matches = |s: &str| {
+        scraper::Selector::parse(s)
+            .ok()
+            .map(|rule| region.iter().any(|e| rule.matches(e)))
+    };
+    if !generated {
+        if let Some(hit) = matches(selector) {
+            return hit;
+        }
+    }
+    selector.split(',').any(|s| {
+        if generated {
+            let Some(p) = PSEUDO.find(s) else {
+                return false;
+            };
+            return matches(&s[..p.start()]).unwrap_or(true);
+        }
+        let base = s.split_once(":lang(").map_or(s, |(base, _)| base);
+        matches(base).unwrap_or(false)
+    })
+}
+
+fn uncertain_display(root: ElementRef, region: &[ElementRef], kind: Region) -> bool {
+    static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
+    static CONTENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:^|;)\s*content\s*:").unwrap());
+    if region.iter().any(|n| {
+        n.attr("style").is_some_and(|s| {
+            obscured(&COMMENT.replace_all(s, " "))
+                || s.to_ascii_lowercase().contains("line-through")
+        })
+    }) {
+        return true;
+    }
+    let mut budget = 131072_usize;
+    for sheet in root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "style")
+        .flat_map(|n| n.text())
+    {
+        let sheet = COMMENT.replace_all(sheet, " ");
+        // Retain the parent selector for declarations on either side
+        // of a nested rule, including @media and @layer blocks.
+        let mut stack = Vec::new();
+        for part in sheet.split_inclusive(['{', '}']) {
+            let (selector, rule) = if let Some(prefix) = part.strip_suffix('{') {
+                if stack.len() >= 32 {
+                    return true;
+                }
+                let parent = stack.last().copied();
+                let (props, name) = prefix.rsplit_once(';').unwrap_or(("", prefix));
+                stack.push(name.trim());
+                (parent, props)
+            } else {
+                (stack.pop(), part.trim_end_matches('}'))
+            };
+            let Some(selector) = selector.filter(|s| !s.starts_with('@')) else {
+                continue;
+            };
+            if rule.is_empty() {
+                continue;
+            }
+            let generated = matches!(kind, Region::Measurement) && CONTENT.is_match(rule);
+            let hides = super::inline_hidden_style(rule)
+                || rule.to_ascii_lowercase().contains("line-through")
+                || obscured(rule);
+            if !hides && !generated {
+                continue;
+            }
+            let over_limit =
+                |s: &str| s.len() > 512 || s.split_ascii_whitespace().nth(16).is_some();
+            if selector.len() > 1024
+                || (over_limit(selector) && selector.split(',').any(over_limit))
+            {
+                return true;
+            }
+            budget = budget.saturating_sub(region.len() * (1 + selector.matches(',').count()));
+            if budget == 0
+                || selector.to_ascii_lowercase().contains(":has(")
+                || (hides && affects(selector, region, false))
+                || (generated && affects(selector, region, true))
             {
                 return true;
             }

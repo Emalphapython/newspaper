@@ -193,6 +193,21 @@ fn patch(body: &mut String, anchor: &str, rows: &[String]) {
     body.replace_range(i + anchor.len()..end, &format!("\n\n{}", rows.join("\n\n")));
 }
 
+fn quote_control(e: ElementRef) -> bool {
+    use std::sync::LazyLock;
+    static OTHER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[-_\s])(?:ticker|live|offers?|carousel)(?:$|[-_\s])").unwrap()
+    });
+    id_or_class(e).any(|s| OTHER.is_match(s))
+        || e.attr("aria-live").is_some()
+        || e.attr("data-ticker").is_some()
+        || e.attr("disabled").is_some()
+        || e.attr("aria-disabled")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || matches!(e.attr("role"), Some("timer" | "status" | "log"))
+        || e.attr("itemtype").is_some_and(|s| s.ends_with("/Offer"))
+}
+
 // A short label and its price may be separate, unscored blocks. Bind
 // them to already selected text without letting them compete as prose.
 pub(super) fn compact(
@@ -209,20 +224,7 @@ pub(super) fn compact(
         LazyLock::new(|| regex::Regex::new(r"^\p{Sc}\s*\d+(?:[.,]\d+| \d{3})*$").unwrap());
     let body = &mut article.text;
     let blocked = |e: ElementRef| {
-        static OTHER: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r"(?i)(?:^|[-_\s])(?:ticker|live|offers?|carousel)(?:$|[-_\s])")
-                .unwrap()
-        });
-        excluded(e)
-            || super::owner_layout::disputed_report(e, url)
-            || id_or_class(e).any(|s| OTHER.is_match(s))
-            || e.attr("aria-live").is_some()
-            || e.attr("data-ticker").is_some()
-            || e.attr("disabled").is_some()
-            || e.attr("aria-disabled")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-            || matches!(e.attr("role"), Some("timer" | "status" | "log"))
-            || e.attr("itemtype").is_some_and(|s| s.ends_with("/Offer"))
+        excluded(e) || super::owner_layout::disputed_report(e, url) || quote_control(e)
     };
     let caption = |tag: &str| matches!(tag, "p" | "h2" | "h3" | "h4" | "h5" | "h6");
     // Skip empty layout slots, never a visible qualifier.
@@ -632,4 +634,350 @@ pub(super) fn ranking(doc: &Html, body: &mut String) {
         body.push_str(&data);
         return;
     }
+}
+
+// A separated sign or percent marker still qualifies the number. Check
+// both sides in the selected prose, including across inline elements.
+fn repeats(line: &str, amount: &str) -> bool {
+    line.match_indices(amount).any(|(at, _)| {
+        let before = &line[..at];
+        let after = &line[at + amount.len()..];
+        let after = after.strip_prefix(['.', ',', '،', '؛']).unwrap_or(after);
+        (before.is_empty() || before.ends_with(char::is_whitespace))
+            && (after.is_empty() || after.starts_with(char::is_whitespace))
+            && !before
+                .trim_end()
+                .ends_with(['+', '-', '−', '–', '±', '(', '（'])
+            && !after
+                .trim_start()
+                .starts_with(['%', '٪', '％', '‰', ')', '）'])
+    })
+}
+
+// Paragraphs separate words even when the source has no whitespace
+// between tags. Do not concatenate digits, footnotes or mixed blocks.
+fn cell_text(cell: ElementRef) -> Option<String> {
+    if cell.attr("colspan").is_some() || super::story_focus::joined_digits(cell) {
+        return None;
+    }
+    if cell
+        .descendent_elements()
+        .filter(|n| n.value().name() == "p")
+        .nth(1)
+        .is_none()
+    {
+        return Some(words(cell));
+    }
+    if cell
+        .children()
+        .any(|n| n.value().as_text().is_some_and(|s| !s.trim().is_empty()))
+        || cell.child_elements().any(|e| e.value().name() != "p")
+    {
+        return None;
+    }
+    let parts = cell.child_elements().map(words).collect::<Vec<_>>();
+    parts
+        .iter()
+        .all(|s| {
+            s.contains(char::is_alphanumeric)
+                && s.chars().all(|c| c.is_alphanumeric() || c.is_whitespace())
+        })
+        .then(|| parts.join(" "))
+}
+
+static OTHER: super::LazyLock<super::Regex> = super::LazyLock::new(|| {
+    super::Regex::new(r"(?i)(?:^|[-_\s])(?:dashboard|recommendations?|suggestions?|surveys?|revoked|retracted)(?:$|[-_\s])").unwrap()
+});
+
+// A generic lowercase description is weak evidence. A title-cased
+// caption inside a longer proper name is not an exact subject match.
+// Adjacent calendar labels can precede an otherwise complete name.
+fn complete_subject(text: &str, title: &str, lead: ElementRef) -> bool {
+    let language = lead
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find_map(|n| n.attr("lang"))
+        .unwrap_or("en");
+    let stop = super::stopwords(language);
+    let adjacent = |s: &str| {
+        s.starts_with(char::is_uppercase)
+            && s.ends_with(char::is_alphabetic)
+            && !stop.contains(s.to_lowercase().as_str())
+            && s.parse::<chrono::Weekday>().is_err()
+            && s.parse::<chrono::Month>().is_err()
+    };
+    if !title
+        .chars()
+        .any(|c| c.is_alphabetic() && !c.is_lowercase())
+    {
+        return false;
+    }
+    let named = format!(" {title} ");
+    text.match_indices(&named).any(|(at, _)| {
+        !title
+            .split_whitespace()
+            .all(|s| s.starts_with(char::is_uppercase))
+            || !(text[..at]
+                .split_whitespace()
+                .next_back()
+                .is_some_and(adjacent)
+                || text[at + named.len()..]
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(adjacent))
+    })
+}
+
+// A continuation must not switch to a different report or live panel.
+// Consider the proposed grid and its introduction, never page wrappers.
+fn competing_series(label: &str) -> bool {
+    static SEPARATE: super::LazyLock<super::Regex> = super::LazyLock::new(|| {
+        super::Regex::new(concat!(
+            r"(?i)(?:^|[-_\s])(?:withdrawn|(?:other|next|related|suggested)[-_\s]?",
+            r"(?:stor(?:y|ies)|articles?|reports?|news)|\w*(?:dashboard|watchlist)|price[-_]?board)(?:$|[-_\s])"
+        )).unwrap()
+    });
+    super::WIDGET.is_match(label) || OTHER.is_match(label) || SEPARATE.is_match(label)
+}
+
+// A caption spanning the first row can play the same role as <caption>.
+// Require a complete series of labeled values. The first series must
+// repeat both a subject phrase and an exact amount from the selected text.
+fn measurements(table: ElementRef, context: &str, lead: Option<ElementRef>) -> Option<String> {
+    static VALUE: super::LazyLock<super::Regex> =
+        super::LazyLock::new(|| super::Regex::new(r"^[+−-]?\d+[.,٫]\d+[%٪]?$").unwrap());
+    let mut rows = table
+        .descendent_elements()
+        .filter(|e| e.value().name() == "tr")
+        .peekable();
+    let mut captions = table
+        .child_elements()
+        .filter(|c| c.value().name() == "caption");
+    let (title, width) = if let Some(caption) = captions.next() {
+        if captions.next().is_some() {
+            return None;
+        }
+        (words(caption), rows.peek()?.child_elements().count())
+    } else {
+        let mut header = rows.next()?.child_elements();
+        let heading = header.next()?;
+        if header.next().is_some() {
+            return None;
+        }
+        (words(heading), heading.attr("colspan")?.parse().ok()?)
+    };
+    if !(2..=3).contains(&width) || title.chars().nth(7).is_none() || title.len() > 256 {
+        return None;
+    }
+    let text = format!(" {} ", normalize(context.trim_end_matches([':', '：'])));
+    let named = |name: &str| text.contains(&format!(" {name} "));
+    if let Some(lead) = lead {
+        title
+            .split_whitespace()
+            .filter(|v| v.contains(char::is_alphabetic))
+            .nth(1)?;
+        // A caption may start with a descriptor. Only drop it when the
+        // remainder repeats a linked name and its preceding noun in full.
+        if !complete_subject(&text, &title, lead) {
+            let (prefix, subject) = title.split_once(' ')?;
+            let (_, opening) = context.split_once(' ')?;
+            if prefix.starts_with(char::is_uppercase)
+                || !opening.starts_with(&format!("{subject} "))
+            {
+                return None;
+            }
+            let mut links = lead
+                .descendent_elements()
+                .filter(|n| n.value().name() == "a");
+            let anchor = links.next()?;
+            anchor.attr("href").filter(|h| !h.trim().is_empty())?;
+            let link = words(anchor);
+            if links.next().is_some()
+                || link.split_whitespace().nth(1).is_none()
+                || !subject.ends_with(&format!(" {link}"))
+                || !named(subject)
+            {
+                return None;
+            }
+        }
+    } else {
+        let cue = context.strip_suffix([':', '：'])?.trim();
+        // Either the cue is the caption, or it introduces and qualifies it.
+        // A separate recommendation can end with another company's name.
+        if context.len() > 480
+            || !named(&title)
+            || (cue != title && cue.ends_with(&title))
+            || super::NOISE.is_match(cue)
+            || competing_series(cue)
+        {
+            return None;
+        }
+    }
+    let mut lines = vec![title];
+    let mut repeated = false;
+    for row in rows {
+        let cells = row.child_elements().collect::<Vec<_>>();
+        if cells.len() != width {
+            return None;
+        }
+        let fields = cells
+            .iter()
+            .copied()
+            .map(cell_text)
+            .collect::<Option<Vec<_>>>()?;
+        let amount = &fields[1];
+        if !fields[0].contains(char::is_alphabetic)
+            || !VALUE.is_match(amount)
+            || !amount.starts_with(['-', '−'])
+                && cells[1]
+                    .descendent_elements()
+                    .any(|n| super::named(n, "minus"))
+            || cells[1]
+                .text()
+                .filter(|s| !s.trim().is_empty())
+                .nth(1)
+                .is_some()
+            || fields.get(2).is_some_and(|s| !s.contains(char::is_numeric))
+            || fields.iter().any(|s| s.len() > 256)
+        {
+            return None;
+        }
+        // The same uninterrupted number must exist in the source and
+        // the selected text. A removed sign cannot corroborate the amount.
+        repeated |= repeats(context, amount)
+            && lead.is_some_and(|p| p.text().any(|line| repeats(line, amount)));
+        lines.push(fields.join(" "));
+    }
+    (lines.len() >= 4 && (lead.is_none() || repeated)).then(|| lines.join("\n"))
+}
+
+// Validate each table separately. A trailing recommendation, advertisement
+// or second story cannot supply rows or disqualify a verified first table.
+pub(super) fn closing_tables(
+    lead: ElementRef,
+    copy: &str,
+    page: &super::layout_recovery::Page,
+) -> Option<String> {
+    if copy.len() > 8192 || !copy.contains(char::is_numeric) || copy.chars().nth(39).is_none() {
+        return None;
+    }
+    let disputed = |n: ElementRef| {
+        let role = match n.value().name() {
+            "table" => "table",
+            "tr" => "row",
+            "td" => "cell",
+            "thead" | "tbody" => "rowgroup",
+            _ => "",
+        };
+        quote_control(n)
+            || super::owner_layout::disputed_data(n, page.url)
+            || n.attr("role")
+                .is_some_and(|r| r != role && !matches!(r, "main" | "region"))
+            || n.value()
+                .attrs()
+                .any(|(k, _)| k.starts_with("on") || k == "data-password-protected")
+            || id_or_class(n).any(|s| super::WIDGET.is_match(s) || OTHER.is_match(s))
+    };
+    let mut pieces = Vec::new();
+    let mut region = Vec::new();
+    'tail: for sibling in lead
+        .next_siblings()
+        .filter(|n| !n.value().as_text().is_some_and(|s| s.trim().is_empty()))
+    {
+        let Some(e) = ElementRef::wrap(sibling) else {
+            break;
+        };
+        let blank = matches!(e.value().name(), "p" | "div")
+            && e.children()
+                .all(|n| n.value().as_text().is_some_and(|s| s.trim().is_empty()));
+        let expected = if pieces.len() % 2 == 0 { "table" } else { "p" };
+        if !blank && e.value().name() != expected {
+            break;
+        }
+        const STATIC: &[&str] = &[
+            "thead", "tbody", "caption", "tr", "td", "th", "p", "strong", "b", "span", "em", "i",
+        ];
+        for n in e.descendent_elements() {
+            if region.len() == 512
+                || (n != e && !STATIC.contains(&n.value().name()))
+                || n.value().attrs().any(|(k, _)| {
+                    matches!(
+                        k,
+                        "rowspan"
+                            | "headers"
+                            | "scope"
+                            | "aria-labelledby"
+                            | "aria-describedby"
+                            | "aria-owns"
+                            | "itemprop"
+                            | "title"
+                    ) || k.starts_with("data-") && k != "data-layout"
+                })
+                || if n.value().name() == "table" {
+                    id_or_class(n).any(competing_series)
+                } else {
+                    id_or_class(n).any(|s| NOISE.is_match(s))
+                }
+                || super::story_focus::foreign_report(n, page.url)
+                || disputed(n)
+            {
+                break 'tail;
+            }
+            region.push(n);
+        }
+        if !blank {
+            pieces.push((e, region.len()));
+        }
+    }
+    let (&(first, mut end), rest) = pieces.split_first()?;
+    let first_end = end;
+    let mut blocks = vec![measurements(first, copy, Some(lead))?];
+    for pair in rest.chunks_exact(2) {
+        let (intro, _) = pair[0];
+        let (table, limit) = pair[1];
+        let cue = words(intro);
+        // Beyond the original subject, require continuous editorial markup.
+        if table.attr("class") != first.attr("class") {
+            break;
+        }
+        let Some(grid) = measurements(table, &cue, None) else {
+            break;
+        };
+        blocks.extend([cue, grid]);
+        end = limit;
+    }
+    region.truncate(end);
+    let root = page.doc.root_element();
+    let extra = lead
+        .descendent_elements()
+        .chain(lead.ancestors().filter_map(ElementRef::wrap));
+    for n in extra {
+        if region.len() == 512 || disputed(n) {
+            return None;
+        }
+        region.push(n);
+    }
+    if normalize(copy) != normalize(&super::text_with_breaks(lead))
+        || !page.agrees("access", false, |s| matches!(s, "public" | "free"))
+        || !page.agrees("premium", false, |s| matches!(s, "false" | "0"))
+        || !page.permits_recovery()
+        || root
+            .descendent_elements()
+            .any(|n| access_marker(n) || id_or_class(n).any(|s| RESTRICTED.is_match(s)))
+    {
+        return None;
+    }
+    // A stylesheet can hide a later table while leaving the original
+    // series visible. Validate the first independently in that case.
+    if super::owner_layout::styled_measurement(root, &region) {
+        if end == first_end {
+            return None;
+        }
+        region.drain(first_end..end);
+        if super::owner_layout::styled_measurement(root, &region) {
+            return None;
+        }
+        blocks.truncate(1);
+    }
+    Some(blocks.join("\n\n"))
 }

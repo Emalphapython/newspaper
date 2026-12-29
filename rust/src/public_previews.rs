@@ -1610,3 +1610,385 @@ pub(super) fn service_prompt(text: &str) -> bool {
                 .is_some_and(|start| start.eq_ignore_ascii_case(s))
         })
 }
+
+// Short public descriptions can be sales copy or reformatted headlines.
+// Require new detail about the subject. Unspaced titles need a pair of
+// shared bigrams or a shared term and a figure.
+fn reporting_deck(title: &str, line: &str) -> bool {
+    static PITCH: super::LazyLock<super::Regex> = super::LazyLock::new(|| {
+        super::Regex::new(concat!(
+            r"(?i)https?://|\b(?:subscribe (?:now|today|to)|(?:sign up|log in|sign in|register|",
+            r"unlock|join us) (?:now|today|for|to|and)|(?:get|enjoy) (?:exclusive|unlimited) access|",
+            r"(?:start|try) (?:a|your) free trial|create (?:a |your )(?:free )?account|",
+            r"(?:get|read) the full (?:story|article)|continue reading|abonnez-vous|inscrivez-vous|",
+            r"(?:découvrez|profitez de) notre offre|créez (?:un|votre) compte|",
+            r"suscr[ií]bete|assine (?:agora|nossa))\b|",
+            r"(?:请|立即|欢迎|马上)(?:订阅|登录|扫码|注册|点击|购买|开通)|(?:订阅|訂閱)我们|免费试用|",
+            r"继续阅读|阅读全文|今すぐ購読|会員限定|会員登録|ログインして|続きを読む|今なら月額",
+        )).unwrap()
+    });
+    if title.len() > 1024 || line.len() > 4096 || service_prompt(line) || PITCH.is_match(line) {
+        return false;
+    }
+    let words = |s: &str| super::title_key(&s.replace(['’', '\''], " "));
+    let key = words(title);
+    let detail = words(line);
+    let compact = detail.replace(' ', "");
+    let head = key.replace(' ', "");
+    if compact.chars().nth(29).is_none() || compact.contains(&head) || head.contains(&compact) {
+        return false;
+    }
+    if !key.contains(' ') && !detail.contains(' ') {
+        let letters: Vec<_> = head.chars().collect();
+        let mut terms = letters
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| compact.contains(&w.iter().collect::<String>()));
+        return line.contains(['、', '，', '。', '；'])
+            && terms.next().is_some_and(|(i, first)| {
+                compact.chars().any(char::is_numeric)
+                    || terms.any(|(j, other)| j >= i + 2 && other != first)
+            });
+    }
+    // A shared person or place alone does not tie two different events.
+    // Check the subject beyond the opening words and require additional
+    // detail before a short line can cancel a retry.
+    fn terms(s: &str) -> impl Iterator<Item = &str> {
+        s.split_whitespace()
+            .map(|s| s.strip_prefix("ال").unwrap_or(s))
+            .filter(|s| s.chars().nth(if s.is_ascii() { 3 } else { 2 }).is_some())
+    }
+    let subject = terms(&key).collect::<Vec<_>>();
+    let extra = terms(&detail)
+        .filter(|s| !subject.contains(s))
+        .nth(2)
+        .is_some();
+    let mut shared = subject.iter().enumerate().filter(|(_, w)| {
+        let stem = w.chars().take(6).collect::<String>();
+        terms(&detail).any(|v| v.starts_with(&stem))
+    });
+    extra && shared.next().is_some() && shared.any(|(i, _)| i >= 2 || subject.len() == 2)
+}
+
+// Only story identity fields carry ownership. A locale, design class,
+// tracking id or image URL is independent of the article's permalink.
+fn other_owner(n: ElementRef, url: &str) -> bool {
+    n.value().attrs().any(|(k, v)| match k {
+        "itemid" | "data-url" | "data-post-url" | "data-story-url" | "data-page-url"
+        | "data-article-url" | "data-canonical-url" => v != url,
+        "content" if super::has_itemprop(n, "url") => v != url,
+        _ => false,
+    })
+}
+
+// A missing restricted region does not imply that the body is public.
+// Require independent confirmation of a paid page in this case. Never
+// accept a declaration whose matching region belongs to another story.
+fn attached_body(root: ElementRef, body: ElementRef, class: &str, url: &str) -> bool {
+    if other_owner(body, url) {
+        return false;
+    }
+    let mut matched = false;
+    for n in root
+        .descendent_elements()
+        .filter(|n| n.value().classes().any(|c| c.eq_ignore_ascii_case(class)))
+    {
+        if n.parent().as_ref().map(|p| p.id()) != Some(body.id())
+            || other_owner(n, url)
+            || !n.value().classes().any(|c| c == class)
+        {
+            return false;
+        }
+        matched = true;
+    }
+    matched
+        || ["article.access", "article:access", "access"]
+            .into_iter()
+            .any(|key| {
+                super::embedded::unique_meta(root, url, key).is_some_and(super::denied_access)
+            })
+}
+
+// A short subtitle can lose to a sign-in message. Only take the line
+// immediately after a verified headline, outside the article body. Metadata
+// corroborates that line, but cannot supply any of the returned text.
+pub(super) fn header_deck(doc: &Html, url: &str, title: &str) -> Option<String> {
+    use super::{embedded, owner_layout};
+    fn after(node: ElementRef<'_>) -> Option<ElementRef<'_>> {
+        for n in node.next_siblings() {
+            if n.value().as_text().is_some_and(|s| !s.trim().is_empty()) {
+                return None;
+            }
+            if let Some(el) = ElementRef::wrap(n).filter(|e| e.value().name() != "style") {
+                return Some(el);
+            }
+        }
+        None
+    }
+    let root = doc.root_element();
+    let mut headings = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1");
+    let h = headings.next()?;
+    let parent = h.parent().and_then(ElementRef::wrap)?;
+    let sub = after(h).or_else(|| {
+        (parent.value().name() == "div"
+            && parent
+                .child_elements()
+                .all(|e| e == h || e.value().name() == "style")
+            && parent
+                .children()
+                .all(|n| n.value().as_text().is_none_or(|s| s.trim().is_empty())))
+        .then(|| after(parent))?
+    })?;
+    if headings.next().is_some()
+        || title.is_empty()
+        || sub.value().name() != "h2"
+        || after(sub).is_some_and(|n| n.value().name() == "h2")
+        || [h, sub].iter().any(|n| n.child_elements().next().is_some())
+        || normalize(&h.text().collect::<String>()) != title
+    {
+        return None;
+    }
+    let line = normalize(&sub.text().collect::<String>());
+    let meta = |k| embedded::unique_meta(root, url, k);
+    let canonical = meta("og:url")?;
+    let description = normalize(meta("og:description")?);
+    if !reporting_deck(title, &line)
+        || (description != line && description.strip_suffix('。') != Some(line.as_str()))
+        || meta("og:type")? != "article"
+        || normalize(meta("og:title")?) != title
+        || url::Url::parse(embedded::permalink(url, Some(canonical))).ok()?
+            != url::Url::parse(canonical).ok()?
+        || embedded::conflicting_url(root, canonical)
+    {
+        return None;
+    }
+    let region: Vec<_> = [h, sub]
+        .into_iter()
+        .chain(h.ancestors().filter_map(ElementRef::wrap))
+        .take(33)
+        .collect();
+    if region.len() > 32 {
+        return None;
+    }
+    let streamed = region.iter().find(|n| n.attr("hidden").is_some()).copied();
+    let mut placed = None;
+    let mut insertion = Vec::new();
+    let body = if let Some(segment) = streamed {
+        if !region.iter().any(|n| n.value().name() == "hgroup") || after(h) != Some(sub) {
+            return None;
+        }
+        insertion = completed_header(doc, segment)?;
+        // A rule can target the final parent instead of the temporary hidden
+        // container. Check the published tree when there are local styles.
+        if root
+            .descendent_elements()
+            .any(|n| n.value().name() == "style")
+        {
+            let mut published = doc.clone();
+            for &(source, dest) in &insertion {
+                while let Some(child) = published.tree.get(source)?.first_child().map(|c| c.id()) {
+                    published.tree.get_mut(dest)?.insert_id_before(child);
+                }
+                published.tree.get_mut(dest)?.detach();
+                published.tree.get_mut(source)?.detach();
+            }
+            placed = Some(published);
+        }
+        None
+    } else {
+        // A placeholder in the header could retire this apparent
+        // heading on completion. Never retain a fallback as the story.
+        if region
+            .iter()
+            .copied()
+            .filter(|n| n.value().name() == "main")
+            .any(|main| {
+                main.descendent_elements().any(|n| {
+                    n.value().name() == "template"
+                        && n.attr("id").is_some_and(|id| id.starts_with("B:"))
+                })
+            })
+        {
+            return None;
+        }
+        let mut bodies = root
+            .descendent_elements()
+            .filter(|n| n.value().name() == "article");
+        let body = bodies.next()?;
+        if bodies.next().is_some()
+            || !region.iter().any(|n| n.value().name() == "main")
+            || !region.iter().any(|n| {
+                matches!(n.value().name(), "div" | "header" | "hgroup") && after(*n) == Some(body)
+            })
+        {
+            return None;
+        }
+        Some(body)
+    };
+    let published = placed.as_ref().unwrap_or(doc);
+    let region: Vec<_> = region
+        .into_iter()
+        .filter(|n| Some(*n) != streamed)
+        .map(|n| ElementRef::wrap(published.tree.get(n.id())?))
+        .collect::<Option<_>>()?;
+    if region.iter().copied().any(|n| {
+        inactive_control(n)
+            || hidden(n, true, &HashSet::new(), false, false)
+            || super::unrelated_detail(n)
+            || super::story_focus::conflicting_context(n, canonical)
+            || owner_layout::declared_conflict(n)
+            || owner_layout::comment_markup(n)
+            || other_owner(n, canonical)
+            || matches!(
+                n.value().name(),
+                "article" | "details" | "s" | "del" | "strike" | "a"
+            )
+            || n.value().attrs().any(|(k, v)| match k {
+                "data-story-id" | "data-post-id" | "data-article-id" | "data-id" => true,
+                "data-version" | "data-edition" => !matches!(v, "current" | "published"),
+                _ => false,
+            })
+    }) || owner_layout::styled_header(published.root_element(), &region)
+    {
+        return None;
+    }
+    // Require one unambiguous article declaration. A graph can have a
+    // second entry for the same story restricting the apparent summary.
+    let mut scripts = root.descendent_elements().filter(|n| {
+        embedded::structured_script(*n)
+            && n.text().any(|s| {
+                s.contains("NewsArticle")
+                    || s.contains("\"headline\"")
+                    || s.contains("isAccessibleForFree")
+                    || s.contains("\"hasPart\"")
+            })
+    });
+    let script = scripts.next()?;
+    if scripts.next().is_some()
+        || other_owner(script, canonical)
+        || owner_layout::declared_conflict(script)
+        || script
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .chain([script])
+            .any(|n| super::hidden_control(n) && !insertion.iter().any(|(id, _)| *id == n.id()))
+    {
+        return None;
+    }
+    let raw = script.text().next().filter(|s| s.len() <= 256 * 1024)?;
+    let mut data: serde_json::Value = serde_json::from_str(raw).ok()?;
+    // Lists often include harmless WebPage or BreadcrumbList metadata.
+    // Reject any second article or access declaration in the same list.
+    let mut item = if let Some(entries) = data.as_array_mut() {
+        let mut candidates = entries.iter_mut().filter(|e| {
+            e.get("isAccessibleForFree").is_some()
+                || e.get("hasPart").is_some()
+                || e.get("@graph").is_some()
+                || e["@type"].as_str().is_some_and(|t| t.ends_with("Article"))
+        });
+        let first = candidates.next()?.take();
+        if candidates.next().is_some() {
+            return None;
+        }
+        first
+    } else {
+        data
+    };
+    let page = &item["mainEntityOfPage"];
+    if item["@type"] != "NewsArticle"
+        || item["isAccessibleForFree"] != false
+        || item.get("@graph").is_some()
+        || item.get("mainEntity").is_some()
+        || normalize(item["headline"].as_str()?) != title
+        || normalize(item["description"].as_str()?) != line
+        || !(page == canonical || page["@id"] == canonical)
+        || page.get("url").is_some_and(|v| v != canonical)
+        || ["url", "canonicalUrl"]
+            .iter()
+            .any(|k| item.get(k).is_some_and(|v| v != canonical))
+        || item
+            .get("@id")
+            .is_some_and(|v| v.as_str().and_then(|s| s.split('#').next()) != Some(canonical))
+    {
+        return None;
+    }
+    let fields = item.as_object_mut()?;
+    fields.remove("isAccessibleForFree");
+    match (body, fields.remove("hasPart")) {
+        (Some(body), Some(parts)) => {
+            let mut selectors = std::collections::HashMap::new();
+            let regions = parts
+                .as_array()
+                .map_or(std::slice::from_ref(&parts), Vec::as_slice);
+            if !read_parts(regions, &mut selectors) || selectors.len() != 1 {
+                return None;
+            }
+            let (class, free) = selectors.into_iter().next()?;
+            if free
+                || !class
+                    .trim_start_matches('-')
+                    .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !attached_body(root, body, &class, canonical)
+            {
+                return None;
+            }
+        }
+        (None, None) => {}
+        _ => return None,
+    }
+    if embedded::disputed_state(&item) {
+        return None;
+    }
+    Some(line)
+}
+
+// A completed insertion may sit inside another pending segment. Require
+// every destination to be a bare placeholder leading directly to the body.
+fn completed_header<'a>(
+    doc: &'a Html,
+    mut segment: ElementRef<'a>,
+) -> Option<Vec<(super::NodeId, super::NodeId)>> {
+    let mut chain = Vec::new();
+    let mut slots = std::collections::HashMap::new();
+    let completed = super::stream::completed_segments(doc, &mut slots);
+    for _ in 0..=slots.len().min(31) {
+        let id = segment.attr("id")?;
+        if segment.value().name() != "div"
+            || segment.attr("hidden").is_none()
+            || segment.value().attrs().count() != 2
+            || !completed.contains(id)
+            || segment.parent().and_then(ElementRef::wrap)?.value().name() != "body"
+        {
+            return None;
+        }
+        let dest = ElementRef::wrap(doc.tree.get(*slots.get(id)?)?)?;
+        if dest.value().name() != "template" || dest.value().attrs().count() != 1 {
+            return None;
+        }
+        if dest.attr("id")?.starts_with("B:") {
+            // With local CSS, fallback siblings can affect :only-child
+            // and :nth-of-type after replacement. Require a bare boundary.
+            let mut following = dest
+                .next_siblings()
+                .filter(|n| !n.value().as_text().is_some_and(|t| t.trim().is_empty()));
+            let end =
+                following.position(|n| n.value().as_comment().is_some_and(|s| &**s == "/$"))?;
+            if end != 0
+                && doc
+                    .root_element()
+                    .descendent_elements()
+                    .any(|n| n.value().name() == "style")
+            {
+                return None;
+            }
+        }
+        chain.push((segment.id(), dest.id()));
+        segment = dest.parent().and_then(ElementRef::wrap)?;
+        if segment.value().name() == "body" {
+            return Some(chain);
+        }
+    }
+    None
+}
