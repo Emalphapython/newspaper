@@ -19,6 +19,7 @@ pub(super) struct Page<'a> {
     allowed: OnceCell<bool>,
     opening: OnceCell<Vec<super::NodeId>>,
     access: OnceCell<bool>,
+    copies: OnceCell<(super::NodeId, super::NodeId)>,
     summary: OnceCell<Option<(String, String)>>,
 }
 
@@ -30,6 +31,7 @@ impl<'a> Page<'a> {
             allowed: OnceCell::new(),
             opening: OnceCell::new(),
             access: OnceCell::new(),
+            copies: OnceCell::new(),
             summary: OnceCell::new(),
         }
     }
@@ -85,6 +87,15 @@ impl<'a> Page<'a> {
             })
             .as_ref()
             .is_some_and(|(h, s)| h == title && s == lead && lead.chars().count() < 512)
+    }
+
+    // A rejected or unscored second copy must never remove the first.
+    pub(super) fn deduplicate_lead(&self, rows: &mut Vec<super::Passage>) {
+        if let Some(&(deck, start)) = self.copies.get() {
+            if rows.iter().any(|p| p.id == start && p.score > 0) {
+                rows.retain(|p| p.id != deck);
+            }
+        }
     }
 
     // An absent declaration can be optional. Duplicate, disputed and
@@ -243,18 +254,7 @@ impl<'a> Page<'a> {
         const STRUCTURE: &[&str] = &[
             "main", "article", "section", "div", "header", "h1", "p", "html", "body",
         ];
-        const OTHER: &[&str] = &[
-            "author",
-            "ticker",
-            "profile",
-            "card",
-            "deleted",
-            "correction",
-            "archive",
-            "archived",
-            "withdrawn",
-            "note",
-        ];
+        const OTHER: &[&str] = &["author", "ticker", "profile", "card", "correction", "note"];
         let disputed = |n: ElementRef| {
             !STRUCTURE.contains(&n.value().name())
                 || owner_layout::disputed_report(n, self.url)
@@ -272,7 +272,7 @@ impl<'a> Page<'a> {
                     _ => true,
                 })
                 || label(n, OTHER)
-                || id_or_class(n).any(|s| NOISE.is_match(s) || super::WIDGET.is_match(s))
+                || earlier_edition(n)
         };
         if headings.next().is_some()
             || h.child_elements().next().is_some()
@@ -283,7 +283,18 @@ impl<'a> Page<'a> {
                 .map(|n| n.id())
                 != lead.article
             || region.iter().copied().any(disputed)
-            || owner_layout::styled_edit(root, &region)
+            || if region
+                .iter()
+                .any(|n| id_or_class(*n).any(|s| NOISE.is_match(s) || super::WIDGET.is_match(s)))
+            {
+                // Style names can describe the page layout. Check the
+                // actual visibility and generated qualifiers instead.
+                !self.permits_verified_preview()
+                    || competing_values(&lead.text, &first.text)
+                    || owner_layout::styled_measurement(root, &region)
+            } else {
+                owner_layout::styled_edit(root, &region)
+            }
         {
             return None;
         }
@@ -362,7 +373,7 @@ impl<'a> Page<'a> {
     pub(super) fn plain_opening(&self, line: ElementRef) -> Option<()> {
         let plain = |n: ElementRef| {
             n.value().name() == "div"
-                && n.value().attrs().next().is_none()
+                && n.value().attrs().all(|(k, _)| matches!(k, "class" | "id"))
                 && n.child_elements().next().is_none()
         };
         if !plain(line) {
@@ -381,18 +392,25 @@ impl<'a> Page<'a> {
             _ => return None,
         };
         let elements = owner.child_elements().take(35).collect::<Vec<_>>();
-        let [h, opening @ .., panel] = elements.as_slice() else {
+        let (h, siblings) = elements.split_first()?;
+        if elements.len() == 35 || h.value().name() != "h1" || h.child_elements().next().is_some() {
             return None;
-        };
-        if elements.len() == 35
-            || h.value().name() != "h1"
-            || h.child_elements().next().is_some()
-            || !id_or_class(*panel)
+        }
+        // The same layout panel can appear at either end of the column.
+        // After a panel, require a corroborated run, never a lone text box.
+        let labelled = |n: ElementRef| {
+            id_or_class(n)
                 .flat_map(str::split_ascii_whitespace)
-                .any(|s| layout_label(*panel, s))
-            || [owner, column, *h]
-                .iter()
-                .any(|n| n.value().attrs().next().is_some())
+                .any(|s| layout_label(n, s))
+        };
+        let (opening, panel, panel_first) = match siblings {
+            [rows @ .., end] if labelled(*end) => (rows, end, false),
+            [start, rows @ ..] if labelled(*start) => (rows, start, true),
+            _ => return None,
+        };
+        if [owner, column, *h]
+            .iter()
+            .any(|n| n.value().attrs().next().is_some())
             || [owner, column].iter().any(|n| {
                 n.children()
                     .any(|c| c.value().as_text().is_some_and(|s| !s.trim().is_empty()))
@@ -409,11 +427,35 @@ impl<'a> Page<'a> {
         } else {
             return None;
         };
-        if rows.len() > 32 || !rows.contains(&line) || !rows.iter().all(|n| plain(*n)) {
+        if rows.len() > 32
+            || panel_first && rows.len() < 2 && line.value().attrs().next().is_none()
+            || !rows.contains(&line)
+            || !rows.iter().all(|n| plain(*n))
+        {
             return None;
         }
-        let lead = bounded(*rows.first()?);
-        if rows.len() > 1 && !self.confirms_lead(&bounded(*h), &lead) {
+        let first = *rows.first()?;
+        let lead = bounded(first);
+        // A corrected opening can be a single styled line. The
+        // publisher must repeat that line on this same article.
+        let marked = rows.iter().any(|n| n.value().attrs().next().is_some());
+        if marked || panel_first {
+            // A neighboring layout cannot override an explicit body.
+            if body(*panel)
+                || !self.permits_verified_preview()
+                || competing_values(&lead, &bounded(panel.child_elements().next()?))
+                || panel
+                    .value()
+                    .attrs()
+                    .any(|(k, _)| !matches!(k, "class" | "id"))
+            {
+                return None;
+            }
+            if marked && (rows.len() != 1 || !confirmed_update(first, &lead, *h, self.url)) {
+                return None;
+            }
+        }
+        if (marked || rows.len() > 1) && !self.confirms_lead(&bounded(*h), &lead) {
             return None;
         }
         self.plain_report(*h, owner, &lead, None)?;
@@ -471,6 +513,13 @@ impl<'a> Page<'a> {
         Some(())
     }
 
+    pub(super) fn permits_verified_preview(&self) -> bool {
+        self.agrees("access", false, |s| matches!(s, "free" | "public"))
+            && self.agrees("premium", false, |s| matches!(s, "false" | "0"))
+            && self.agrees("isAccessibleForFree", false, |s| matches!(s, "true" | "1"))
+            && self.permits_recovery()
+    }
+
     pub(super) fn permits_recovery(&self) -> bool {
         *self
             .allowed
@@ -504,6 +553,233 @@ impl<'a> Page<'a> {
                     !super::embedded::disputed_state_with(&props[*key], &["isMembersOnly"])
                 })
             })
+    }
+}
+
+// A page form can own an ordinary reading column while its only controls
+// are hidden postback fields. Keep its confirmed sequence of sibling paragraphs.
+// In particular, do not turn the form's other panels into article text.
+impl Page<'_> {
+    // Some pages declare a second route to the same edition in their
+    // social card. Require a canonical request, matching headline, same
+    // origin, stable numeric id and the same opening before accepting it.
+    fn form_identity(&self, name: &str, lead: &str) -> bool {
+        let root = self.doc.root_element();
+        if !self.agrees("og:title", false, |s| {
+            self.matches_heading(name, s)
+                || s.strip_suffix(name).is_some_and(|prefix| {
+                    prefix.ends_with(" - ")
+                        && root
+                            .descendent_elements()
+                            .any(|n| n.value().name() == "title" && bounded(n) == s)
+                })
+        }) {
+            return false;
+        }
+        if self.agrees("og:url", false, |s| s == self.url) {
+            return !super::embedded::conflicting_url(root, self.url);
+        }
+        let Some(social) = super::embedded::unique_meta(root, self.url, "og:url") else {
+            return false;
+        };
+        let (Ok(a), Ok(b)) = (url::Url::parse(self.url), url::Url::parse(social)) else {
+            return false;
+        };
+        let id = |s: &str| s.len() >= 4 && s.bytes().all(|c| c.is_ascii_digit());
+        let tail = a.path().rsplit('/').next().unwrap_or_default();
+        a.origin() == b.origin()
+            && matches!(a.scheme(), "https" | "http")
+            && id(tail)
+            && b.path().rsplit('/').next() == Some(tail)
+            && [&a, &b].into_iter().all(|u| {
+                u.query().is_none()
+                    && u.fragment().is_none()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            })
+            && root
+                .descendent_elements()
+                .filter(|n| n.value().name() == "link" && n.attr("rel") == Some("canonical"))
+                .map(|n| n.attr("href"))
+                .eq([Some(self.url)])
+            && self.agrees("og:description", true, |s| {
+                let common = title_key(lead)
+                    .chars()
+                    .zip(title_key(s).chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                common >= 48
+            })
+            && !super::embedded::conflicting_url_with_alias(root, social, |x| x == self.url)
+    }
+
+    pub(super) fn form_story(&self, title: &str) -> Option<String> {
+        use super::owner_layout;
+        let form = self
+            .doc
+            .root_element()
+            .descendent_elements()
+            .find(|n| n.value().name() == "form")?;
+        if title.is_empty()
+            || !form
+                .attr("method")
+                .is_some_and(|m| m.eq_ignore_ascii_case("post"))
+            || super::web_forms_page(form)
+        {
+            return None;
+        }
+        // A spacer or byline padded with non-breaking spaces can look
+        // like prose in a byte count. Count the visible letters instead.
+        let narrative = |n: ElementRef| {
+            bounded(n)
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .nth(11)
+                .is_some()
+        };
+        let mut headline = None;
+        let mut opening = None;
+        let mut state = false;
+        let mut generator = false;
+        let mut sharing = false;
+        for n in form.descendent_elements() {
+            match n.value().name() {
+                "input"
+                    if n.attr("type")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("hidden")) =>
+                {
+                    match n.attr("name") {
+                        Some("__VIEWSTATE") => state = true,
+                        Some("__VIEWSTATEGENERATOR") => generator = true,
+                        _ => return None,
+                    }
+                }
+                "textarea"
+                    if n.parent().is_some_and(|p| p.id() == form.id())
+                        && super::hidden_layout(n)
+                        && n.text().all(|s| s.trim().is_empty()) =>
+                {
+                    sharing = true
+                }
+                "input" | "select" | "textarea" | "button" | "fieldset" | "search" => return None,
+                "h1" => headline = Some(n),
+                tag if heading_tag(tag)
+                    && headline.is_some()
+                    && opening.is_none()
+                    && owner_layout::linked_heading(n) =>
+                {
+                    return None
+                }
+                "p" if headline.is_some() && opening.is_none() && prose(n) && narrative(n) => {
+                    opening = Some(n)
+                }
+                _ => {}
+            }
+        }
+        if !sharing && !(state && generator) {
+            return None;
+        }
+        let h = headline?;
+        let first = opening?;
+        let column = first
+            .ancestors()
+            .take_while(|n| n.id() != form.id())
+            .filter_map(ElementRef::wrap)
+            .find(|n| matches!(n.value().name(), "div" | "section"))?;
+        let name = bounded(h);
+        name.chars().nth(5)?;
+        let disputed = |n: ElementRef| {
+            n.value().name() == "a"
+                || earlier_edition(n)
+                || owner_layout::conflicting_record(n, self.url)
+                || matches!(n.attr("role"), Some("search" | "feed" | "grid" | "listbox"))
+                || label(
+                    n,
+                    &["feed", "search", "ticker", "dashboard", "rating", "survey"],
+                )
+                || if n == form {
+                    owner_layout::disputed_slot(n, self.url)
+                } else {
+                    owner_layout::disputed_report(n, self.url)
+                }
+        };
+        let root = self.doc.root_element();
+        if !self.matches_heading(&name, title)
+            || !self.form_identity(&name, &bounded(first))
+            || !unlinked(h)
+            || !h
+                .ancestors()
+                .take(3)
+                .any(|a| column.ancestors().take(2).any(|b| a.id() == b.id()))
+            || !root
+                .descendent_elements()
+                .filter(|n| matches!(n.value().name(), "form" | "h1"))
+                .eq([form, h])
+        {
+            return None;
+        }
+        let rows = evidence(column, self.url)?;
+        if rows
+            .iter()
+            .any(|n| n.value().name() != "p" || !unlinked(*n))
+        {
+            return None;
+        }
+        let region = h
+            .descendants()
+            .chain(h.ancestors())
+            .chain(column.descendants())
+            .chain(column.ancestors())
+            .filter_map(ElementRef::wrap)
+            .collect::<Vec<_>>();
+        if region.iter().copied().any(disputed) || owner_layout::styled_column(root, &region) {
+            return None;
+        }
+        let mut paragraphs = rows.into_iter().filter(|n| narrative(*n));
+        let (a, b) = (paragraphs.next()?, paragraphs.next()?);
+        if a != first
+            || a.parent() != b.parent()
+            || paragraphs.any(|n| n.parent() != first.parent())
+        {
+            return None;
+        }
+        let lines = [bounded(a), bounded(b)];
+        if lines[0] == lines[1]
+            || !on_topic(&title_key(&name), &title_key(&lines.join(" ")), true)
+            || lines
+                .iter()
+                .any(|s| super::public_previews::service_prompt(s))
+            || !lines.iter().any(|s| s.ends_with(super::SENTENCE_ENDS))
+            || !self.permits_verified_preview()
+            || !self.permits_label(column)
+        {
+            return None;
+        }
+        // Score-based trimming can lose the last short price in a table
+        // written as paragraphs. Read the consecutive visible rows once.
+        let parent = first.parent().and_then(ElementRef::wrap)?;
+        let mut text = Vec::new();
+        for p in parent.child_elements().skip_while(|n| *n != first) {
+            if p.value().name() == "br" {
+                continue;
+            }
+            if p.value().name() != "p"
+                || !unlinked(p)
+                || p.descendent_elements().skip(1).any(|n| {
+                    !matches!(
+                        n.value().name(),
+                        "span" | "b" | "em" | "i" | "strong" | "br"
+                    )
+                })
+            {
+                return None;
+            }
+            let value = normalize(&p.text().collect::<String>());
+            if !value.is_empty() {
+                text.push(value);
+            }
+        }
+        (text.len() >= 2).then(|| text.join("\n\n"))
     }
 }
 
@@ -542,6 +818,46 @@ fn label(e: ElementRef, words: &[&str]) -> bool {
     id_or_class(e)
         .flat_map(str::split_ascii_whitespace)
         .any(|token| has_label(token, words))
+}
+
+// A lone timestamp, heading or invitation to continue reading must keep
+// retries available. A short update can have a cue followed by the claim.
+fn confirmed_update(line: ElementRef, text: &str, heading: ElementRef, url: &str) -> bool {
+    !earlier_edition(line)
+        && !super::owner_layout::disputed_data(line, url)
+        && !super::public_previews::service_prompt(text)
+        && text.ends_with(super::SENTENCE_ENDS)
+        && title_key(text) != title_key(&bounded(heading))
+        && text
+            .split([':', '：', '。', '！', '؟', '۔', '।'])
+            .flat_map(|s| s.split(". "))
+            .filter(|s| s.chars().filter(|c| c.is_alphabetic()).nth(2).is_some())
+            .nth(1)
+            .is_some()
+}
+
+// A publisher can mark an earlier revision explicitly, independently
+// of the layout that holds it. Matching metadata can be stale too.
+fn earlier_edition(n: ElementRef) -> bool {
+    label(
+        n,
+        &[
+            "stale",
+            "archive",
+            "archived",
+            "deleted",
+            "withdrawn",
+            "old",
+            "expired",
+            "removed",
+            "superseded",
+            "outdated",
+            "retracted",
+            "incorrect",
+            "draft",
+            "previous",
+        ],
+    )
 }
 
 fn bounded(n: ElementRef) -> String {
@@ -1016,6 +1332,32 @@ fn figures(line: &str) -> Vec<String> {
         .collect()
 }
 
+// A correction can quote the withdrawn value before or after its replacement.
+// Compare the full sequence for each unit. Dates and counts are not rates.
+fn competing_values(lead: &str, other: &str) -> bool {
+    fn measurements(line: &str) -> (Vec<String>, Vec<String>) {
+        static PERCENT: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)(\p{Nd})\s*per\s*cent\b").unwrap());
+        static PRICE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\p{Sc}\s*[+−-]?\s*\p{Nd}+(?:[.,．٫]\p{Nd}+)*").unwrap());
+        let mut prices = Vec::new();
+        let remaining = PRICE.replace_all(line, |m: &regex::Captures<'_>| {
+            prices.push(m[0].replace(char::is_whitespace, ""));
+            " "
+        });
+        let rates = figures(&PERCENT.replace_all(&remaining, "${1}%"))
+            .into_iter()
+            .filter(|v| v.contains(['.', ',', '%']))
+            .map(|v| v.trim_end_matches('%').to_owned())
+            .collect();
+        (rates, prices)
+    }
+    let (rates, amounts) = measurements(lead);
+    let (other_rates, other_amounts) = measurements(other);
+    let conflict = |a: &[String], b: &[String]| !a.is_empty() && !b.is_empty() && a != b;
+    conflict(&rates, &other_rates) || conflict(&amounts, &other_amounts)
+}
+
 fn corroborated_brief(heading: &str, title: &str, lead: &str, short: bool) -> bool {
     let weak_match = short && title.chars().any(cjk);
     if !heading.chars().any(char::is_numeric) {
@@ -1157,17 +1499,38 @@ fn inspect(e: ElementRef, page: &Page) -> Option<()> {
         return None;
     }
     let parent = e.parent().and_then(ElementRef::wrap)?;
+    // A headline-free fragment can consist solely of a sentence and its
+    // dated observations. A price grid alone cannot identify the story.
+    if let [lead] = nodes.as_slice() {
+        if parent.value().name() == "body"
+            && parent.child_elements().eq([e])
+            && e.child_elements().next() == Some(*lead)
+            && lead.child_elements().next().is_none()
+            && [parent, e].into_iter().all(|n| {
+                n.children().all(|c| {
+                    c.value().is_element()
+                        || c.value().as_text().is_some_and(|s| s.trim().is_empty())
+                })
+            })
+            && super::price_rows::standalone_report(e, *lead, &bounded(*lead), page).is_some()
+        {
+            return Some(());
+        }
+    }
     if e.next_siblings().find_map(ElementRef::wrap).is_none() && closing(e, parent).is_some() {
         return Some(());
     }
-    let Opening {
+    let Some(Opening {
         headline,
         title,
         text,
         declared_title,
         credited,
         multiple,
-    } = opening(e, parent)?;
+    }) = opening(e, parent)
+    else {
+        return page.repeated_summary(parent, e, &nodes);
+    };
     if !text.is_empty()
         && page.agrees("og:description", true, |s| {
             let key = title_key(s);

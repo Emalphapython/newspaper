@@ -399,3 +399,100 @@ fn generated_signs_matter_only_on_the_selected_figures() {
         );
     }
 }
+
+#[test]
+fn a_standalone_report_can_supply_its_own_layout_evidence() {
+    let report = format!("<p>{LEAD}</p><p>&nbsp;</p>{}", levels());
+    let expected = format!("{LEAD}\n\n{FIRST}");
+    for attr in [
+        "class='drawer-menu-shell'",
+        "id='rail_navigation_slot'",
+        "class='social-layout-column'",
+    ] {
+        let page = format!("<div {attr}>{report}</div>");
+        assert_eq!(parse(&page, "en").text, expected, "{attr}");
+    }
+    let page = format!("<div class='drawer-menu-shell'>{report}</div>");
+    for control in [
+        page.replace("drawer-menu-shell", "menu"),
+        page.replace("drawer-menu-shell", "drawer-menu-shell promo"),
+        page.replace("drawer-menu-shell", "drawer-menu-shell stock-watchlist"),
+        page.replace("<div ", "<div role='navigation' "),
+        page.replace("<div ", "<div data-access='private' "),
+        page.replace("<div ", "<div hidden "),
+        page.replace("</div>", "<button>Open menu</button></div>"),
+        page.replace("</div>", "<nav><a href='/'>Home</a></nav></div>"),
+        page.replace("</div>", "Withdrawn</div>"),
+        page.replace("<table>", "<table hidden>"),
+        page.replace("40.65", "<a href='/other'>40.65</a>"),
+        page.replacen("47.82", "−47.82", 1),
+        page.replacen("Harwood", "Millford", 1),
+        format!("<style>td {{display:none}}</style>{page}"),
+        format!("<meta name='access' content='private'>{page}"),
+        format!("<main><p>The airport has reopened after technicians completed the required repairs to its main runway.</p></main>{page}"),
+    ] {
+        assert!(!parse(&control, "en").text.contains("reservoir"), "{control}");
+    }
+}
+
+#[test]
+fn every_standalone_observation_needs_a_complete_calendar_date() {
+    let grid = levels();
+    let native = grid
+        .replace("<tr><td colspan='3'><p><strong>", "<caption>")
+        .replace("</strong></p></td></tr>", "</caption>");
+    for table in [&grid, &native] {
+        let html = format!("<div class='drawer-menu-shell'><p>{LEAD}</p>{table}</div>");
+        for date in ["20 May 2024", "2024-05-20", "20/05/2024", "20.05.2024"] {
+            let page = html.replace("20 May 2024", date);
+            let expected = FIRST.replace("20 May 2024", date);
+            assert_eq!(parse(&page, "en").text, format!("{LEAD}\n\n{expected}"));
+        }
+        for invalid in [
+            "19.99",
+            "3-6 users",
+            "20 May 24",
+            "31 February 2024",
+            "20 May 2024 only",
+        ] {
+            let page = html.replace("20 May 2024", invalid);
+            assert!(parse(&page, "en").text.is_empty(), "{page}");
+        }
+    }
+}
+
+#[test]
+fn a_sales_grid_cannot_identify_a_report() {
+    let caption = "Market Insights";
+    let line = "Get our Market Insights newsletter for only 12.35 dollars a month and receive every report from our team.";
+    let plan = table(
+        caption,
+        &[
+            &["Monthly", "12.35"],
+            &["Quarterly", "31.25"],
+            &["Annual", "99.23"],
+        ],
+    );
+    let discounts = table(
+        caption,
+        &[
+            &["Monthly", "12.35", "19.99"],
+            &["Quarterly", "31.25", "49.99"],
+            &["Annual", "99.23", "199.99"],
+        ],
+    );
+    let report = format!(
+        "<div class='drawer-menu-shell'><p>{LEAD}</p>{}</div>",
+        levels()
+    );
+    for html in [
+        format!("<div class='social-layout-column'><p>{line}</p>{plan}</div>"),
+        format!("<div class='social-layout-column'><p>{line}</p>{discounts}</div>"),
+        format!("<title>Foreign ministry announces reforms</title>{report}"),
+        format!("<meta property='og:description' content='The cost of public transport will rise in June.'>{report}"),
+        format!("<link rel='canonical' href='https://daily.example/other'>{report}"),
+        format!("<div class='social-layout-column'><p>Subscribe to our {caption} newsletter for only 12.35 dollars a month to read this report.</p>{plan}</div>"),
+    ] {
+        assert!(parse(&html,"en").text.is_empty(),"{html}");
+    }
+}

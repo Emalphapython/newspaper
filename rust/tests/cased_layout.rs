@@ -16,6 +16,45 @@ fn page(label: &str, extra: &str, start: &str) -> String {
 }
 
 #[test]
+fn a_matching_summary_can_introduce_one_plain_report() {
+    let summary = format!("<div><p>{LEAD}</p></div>");
+    let expected = format!("{LEAD}\n\n{TERMS}\n\n{LIMIT}");
+    for label in ["Related", "share", "menu", "Story-Highlights"] {
+        let html = page(label, "", &summary);
+        assert_eq!(parse_with_url(&html, URL, "en").text, expected, "{label}");
+        let repeated = html.replace(
+            &format!("<p>{TERMS}</p>"),
+            &format!("<p>{}</p>", LEAD.replace("26 percent", "2.6 percent")),
+        );
+        assert_eq!(parse_with_url(&repeated, URL, "en").text, LEAD);
+        for disputed in [
+            html.replace(
+                "</title>",
+                "</title><meta name='isAccessibleForFree' content='false'>",
+            ),
+            html.replace("og:description", "unused"),
+            html.replace(
+                &summary,
+                &format!("<div><p>{LEAD}</p><p>Withdrawn.</p></div>"),
+            ),
+            html.replace(&summary, &summary.replace("26 percent", "2.6 percent")),
+            html.replace(
+                &format!("<p>{TERMS}"),
+                &format!("<p data-story-url='/earlier'>{TERMS}"),
+            ),
+            html.replace("</h1>", "</h1>Previous edition."),
+            html.replace("<main>", "<meta name='access' content='private'><main>"),
+        ] {
+            let text = parse_with_url(&disputed, URL, "en").text;
+            assert!(
+                !text.contains(TERMS) && !text.contains(LIMIT),
+                "{label} {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn case_does_not_change_ownership_of_a_public_report() {
     let expected = format!("{LEAD}\n\n{TERMS}\n\n{LIMIT}");
     for label in [
@@ -172,16 +211,40 @@ fn an_unmarked_column_can_contain_the_current_decision() {
     let update = "The regulators cancelled the reduction after the insurers submitted revised cost estimates for this year.";
     let next =
         "The existing rates will remain in place until the committee has studied the revised data.";
+    let pair = format!("<div>{update}</div><div>{next}</div>");
+    let wrapped = format!("<div>{pair}</div>");
+    let expected = format!("{update}\n\n{next}");
     for label in ["SHARE", "navigation", "Related", "Story-Highlights"] {
-        let column = format!("<div><div>{update}</div><div>{next}</div></div>");
-        let html = page(label, "", &column).replace(
+        let base = page(label, "", "").replace(
             &format!(r#"content="{LEAD}""#),
             &format!(r#"content="{update}""#),
         );
-        let text = parse_with_url(&html, URL, "en").text;
+        for column in [&pair, &wrapped] {
+            for html in [
+                base.replace("</h1>", &format!("</h1>{column}")),
+                base.replace("</article>", &format!("{column}</article>")),
+            ] {
+                assert_eq!(parse_with_url(&html, URL, "en").text, expected, "{html}");
+            }
+        }
+    }
+
+    let html = page("Related", "", "")
+        .replacen(LEAD, update, 1)
+        .replace("</article>", &format!("{pair}</article>"));
+    for disputed in [
+        html.replace("og:description", "unused"),
+        html.replace(URL, "https://example.org/another"),
+        html.replace(&format!("<div>{next}"), &format!("<div hidden>{next}")),
+        html.replace(
+            &format!("<div>{next}"),
+            &format!("<div data-story-url='/earlier'>{next}"),
+        ),
+        html.replace(&format!("<div>{next}"), &format!("Withdrawn: <div>{next}")),
+    ] {
         assert!(
-            text.contains(update) && text.contains(next) && !text.contains(TERMS),
-            "{label}: {text}"
+            !parse_with_url(&disputed, URL, "en").text.contains(next),
+            "{disputed}"
         );
     }
 }
@@ -374,5 +437,87 @@ fn do_not_turn_a_hidden_digit_or_a_neighbouring_amount_into_a_new_fact() {
         base.replace("</div></article>", "<div style='height:0;overflow:hidden;'><p>Instead of the previous rate, the new offer will raise salaries by 10% this year.</p></div></div></article>"),
     ] {
         assert!(!parse_with_url(&variant,URL,"en").text.contains("10%"));
+    }
+}
+
+#[test]
+fn a_style_name_alone_cannot_hide_a_corroborated_correction() {
+    let title = "City hospital visiting hours";
+    let update = "Decision reversed. Visits resume today.";
+    let previous="The city hospital said that visits have been cancelled on all floors until the end of the month.";
+    let second="The hospital planned to increase staffing this weekend and review the decision in the spring.";
+    let template = format!(
+        r#"<title>{title}</title><link rel="canonical" href="{URL}"><meta property="og:title" content="{title}"><meta property="og:type" content="article"><meta property="og:description" content="{update}"><main><article><h1>{title}</h1><div class="intro">{update}</div><div class="share"><p>{previous}</p><p>{second}</p></div></article></main>"#
+    );
+    for name in ["intro", "standfirst", "text-box", "update-line"] {
+        let page = template.replace("class=\"intro\"", &format!("class='{name}'"));
+        assert_eq!(parse_with_url(&page, URL, "en").text, update);
+    }
+    for blocked in [
+        "hidden",
+        "data-access='private'",
+        "style='display:none'",
+        "data-story-url='/old'",
+        "class='archived'",
+    ] {
+        let page = template.replace("class=\"intro\"", blocked);
+        assert!(
+            !parse_with_url(&page, URL, "en").text.contains(update),
+            "{blocked}"
+        );
+    }
+}
+
+#[test]
+fn a_marked_stub_cannot_end_the_retry_or_override_a_declared_body() {
+    let title = "City hospital visiting hours";
+    let current =
+        "The city hospital has reopened the north wing to visitors with immediate effect.";
+    let second = "The hospital confirmed that it has withdrawn an earlier notice to the contrary.";
+    let old = "The city hospital said that visits have been cancelled on all floors until the end of the month.";
+    let html = |line: &str, attrs: &str| {
+        format!(
+            r#"<title>{title}</title><link rel="canonical" href="{URL}"><meta property="og:title" content="{title}"><meta property="og:type" content="article"><meta property="og:description" content="{line}"><main><article><h1>{title}</h1><div class="story-highlights" {attrs}><p>{current}</p><p>{second}</p></div><div class="intro">{line}</div></article></main>"#
+        )
+    };
+    for stub in [
+        "Read more.",
+        "12:40 p.m.",
+        "Full story below.",
+        "Share this article.",
+        "New.",
+        "Read the full article.",
+        "This is a developing story.",
+    ] {
+        let text = parse_with_url(&html(stub, ""), URL, "en").text;
+        assert!(!text.contains(stub), "{text}");
+    }
+    let claim = html(old, "itemprop='articleBody'");
+    let text = parse_with_url(&claim, URL, "en").text;
+    assert_eq!(text, format!("{current}\n\n{second}"));
+}
+
+#[test]
+fn a_parallel_column_cannot_replace_a_competing_figure() {
+    let stale = "The borrowing rate was 7.25%.";
+    let title = "Board corrects borrowing rate";
+    let correction =
+        "Board corrects borrowing rate to 4.25 percent after the original report was withdrawn.";
+    let later =
+        "The new terms will apply to customers from the first week of July, according to the bank.";
+    let html = format!(
+        r#"<title>{title}</title><link rel="canonical" href="{URL}"><meta property="og:title" content="{title}"><meta property="og:type" content="article"><meta property="og:description" content="{stale}"><main><article><h1>{title}</h1><div class="share"><p>{correction}</p><p>{later}</p></div><div>{stale}</div><div>It would have applied to every new loan.</div></article></main>"#
+    );
+    for rate in [
+        "4.25 percent",
+        "4.25 percent instead of 7.25 percent",
+        "4 per cent",
+        "4.25",
+    ] {
+        let page = html.replace("4.25 percent", rate);
+        assert!(
+            !parse_with_url(&page, URL, "en").text.contains("7.25%"),
+            "{rate}"
+        );
     }
 }

@@ -161,6 +161,23 @@ pub(super) fn matching_report(doc: &Html, name: &str, url: &str) -> ArticleRecor
     })
 }
 
+fn same_record_id(item: &serde_json::Value, url: &str) -> Option<()> {
+    // A site-root fragment can identify a schema node. A
+    // concrete article permalink must agree with this page.
+    if let Some(id) = item.get("@id") {
+        let request = url::Url::parse(url).ok()?;
+        let mut target = request.join(id.as_str()?).ok()?;
+        target.set_fragment(None);
+        if matches!(target.scheme(), "http" | "https")
+            && (target.path() != "/" || target.query().is_some())
+            && !same_article_address(request.as_str(), target.as_str())
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
 pub(super) fn confirms_titles(
     page: &super::layout_recovery::Page,
     displayed: &str,
@@ -182,19 +199,7 @@ pub(super) fn confirms_titles(
                 page.url,
                 "Article",
                 |item, _, addressed| {
-                    // A site-root fragment can identify a schema node. A
-                    // concrete article permalink must agree with this page.
-                    if let Some(id) = item.get("@id") {
-                        let request = url::Url::parse(page.url).ok()?;
-                        let mut target = request.join(id.as_str()?).ok()?;
-                        target.set_fragment(None);
-                        if matches!(target.scheme(), "http" | "https")
-                            && (target.path() != "/" || target.query().is_some())
-                            && !same_article_address(request.as_str(), target.as_str())
-                        {
-                            return None;
-                        }
-                    }
+                    same_record_id(item, page.url)?;
                     (addressed
                         && item["isAccessibleForFree"] == true
                         && item["alternativeHeadline"] == social
@@ -362,6 +367,110 @@ pub(crate) fn structured_body(doc: &Html, title: &str) -> Option<String> {
             e.value().name() == "title" && normalize(&e.text().collect::<String>()) == headline
         }))
     .then_some(body)
+}
+
+// The headline may itself contain a separator. Remove only a verified
+// publisher suffix from both page titles. Read the independent record in
+// the head, never text in a hidden copy of the page.
+pub(super) fn publisher_suffix_body(doc: &Html, url: &str, title: &str) -> Option<String> {
+    if title.is_empty() || url.is_empty() {
+        return None;
+    }
+    let root = doc.root_element();
+    let head = root.child_elements().find(|e| e.value().name() == "head")?;
+    let social = unique_meta(head, url, "og:title")?;
+    let (name, publisher) = [" | ", " - "]
+        .into_iter()
+        .filter_map(|sep| social.rsplit_once(sep))
+        .max_by_key(|(h, _)| h.len())?;
+    if publisher.trim().is_empty()
+        || title != social
+            && !name
+                .strip_prefix(title)
+                .is_some_and(|s| s.starts_with(" | ") || s.starts_with(" - "))
+        || unique_meta(root, url, "og:type")? != "article"
+        || unique_meta(head, url, "og:url")? != url
+        || unique_meta(root, url, "og:title")? != social
+        || unique_meta(root, url, "og:url")? != url
+        || !head.child_elements().any(|n| {
+            n.value().name() == "link"
+                && n.attr("rel") == Some("canonical")
+                && n.attr("href") == Some(url)
+        })
+        || !head.child_elements().any(|n| {
+            n.value().name() == "title" && normalize(&n.text().collect::<String>()) == social
+        })
+        || !super::layout_recovery::Page::new(doc, url).permits_verified_preview()
+    {
+        return None;
+    }
+    let mut record = false;
+    let mut title_seen = false;
+    let disputed = |n| {
+        public_copy::conflicting_region(n, url) || super::owner_layout::conflicting_record(n, url)
+    };
+    for n in root.descendants().filter_map(ElementRef::wrap) {
+        match n.value().name() {
+            "html" | "head" | "body" => {}
+            "main" | "article" | "h1" => {
+                // The duplicated page copy may be inert. Its ownership and
+                // any contrary publication flags still have to agree.
+                if disputed(n)
+                    || n.ancestors().filter_map(ElementRef::wrap).any(disputed)
+                    || n.value().name() == "h1" && normalize(&n.text().collect::<String>()) != name
+                {
+                    return None;
+                }
+                continue;
+            }
+            "meta" | "link"
+                if n.attr("rel") == Some("canonical")
+                    || ["name", "property"]
+                        .iter()
+                        .filter_map(|k| n.attr(k))
+                        .any(|v| {
+                            ["og:title", "og:url", "og:type"]
+                                .iter()
+                                .any(|k| v.eq_ignore_ascii_case(k))
+                        }) => {}
+            "title" => {
+                if title_seen {
+                    return None;
+                }
+                title_seen = true;
+            }
+            "script" if structured_script(n) && n.text().any(|v| v.contains("Article")) => {
+                if record || n.parent()?.id() != head.id() {
+                    return None;
+                }
+                record = true;
+            }
+            _ => continue,
+        }
+        if super::hidden_control(n) || disputed(n) {
+            return None;
+        }
+    }
+    let ArticleRecord::Single(body) =
+        matching_article(doc, name, url, "Article", |item, entries, _| {
+            if entries.len() != 1 {
+                return None;
+            }
+            same_record_id(item, url)?;
+            if item["publisher"]["name"] != publisher
+                || item["url"] != url
+                || item["mainEntityOfPage"].is_array()
+            {
+                return None;
+            }
+            let body = item["articleBody"].as_str()?;
+            (!body.contains(['<', '{']) && !super::public_previews::service_prompt(body))
+                .then(|| body.to_owned())
+        })
+    else {
+        return None;
+    };
+    Some(body)
 }
 
 // Pixable stores the published post in a single-line JSON assignment.

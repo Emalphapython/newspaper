@@ -167,7 +167,109 @@ pub(crate) fn brief_column(
     Some(text)
 }
 
+fn plain(n: ElementRef) -> bool {
+    n.child_elements().next().is_none() && n.value().attrs().next().is_none()
+}
+
+fn ungrouped_text(n: ElementRef) -> bool {
+    n.children()
+        .any(|c| c.value().as_text().is_some_and(|s| !s.trim().is_empty()))
+}
+
 impl super::Page<'_> {
+    fn plain_lead(
+        &self,
+        h: ElementRef,
+        column: ElementRef,
+        p: ElementRef,
+        other: Option<ElementRef>,
+    ) -> Option<String> {
+        let article = h.parent().and_then(ElementRef::wrap)?;
+        let mut marks = column.value().attrs();
+        let ("class" | "id", mark) = marks.next()? else {
+            return None;
+        };
+        if marks.next().is_some()
+            || article.value().name() != "article"
+            || !matches!(column.value().name(), "div" | "section")
+            || !super::layout_label(column, mark)
+            || mark.split(['-', '_']).any(|s| {
+                !super::layout_label(column, s)
+                    && !s.eq_ignore_ascii_case("story")
+                    && !s.eq_ignore_ascii_case("layout")
+            })
+            || [h, p]
+                .iter()
+                .any(|n| !plain(*n) || n.text().flat_map(str::chars).nth(511).is_some())
+            || !super::paragraph(p)
+            || ungrouped_text(article)
+            || ungrouped_text(column)
+            || article
+                .value()
+                .attrs()
+                .any(|(k, _)| !matches!(k, "dir" | "lang"))
+        {
+            return None;
+        }
+        let line = bounded(p);
+        self.plain_report(h, article, &line, other)?;
+        (line.ends_with(crate::SENTENCE_ENDS)
+            && !crate::public_previews::service_prompt(&line)
+            && !crate::non_story::standalone(&line)
+            && self.confirms_lead(&bounded(h), &line)
+            && !self
+                .doc
+                .root_element()
+                .descendent_elements()
+                .any(embedded::structured_script)
+            && self.permits_label(column))
+        .then_some(line)
+    }
+
+    // A summary in its own block can be repeated at the start of the full
+    // story. Only admit a single uninterrupted column of plain prose.
+    pub(super) fn repeated_summary(
+        &self,
+        article: ElementRef,
+        column: ElementRef,
+        rows: &[ElementRef],
+    ) -> Option<()> {
+        let [first, _, _, ..] = rows else { return None };
+        let mut children = article.child_elements();
+        let (h, deck) = (children.next()?, children.next()?);
+        let p = deck.child_elements().next()?;
+        if h.value().name() != "h1"
+            || !children.eq([column])
+            || !matches!(deck.value().name(), "div" | "section")
+            || deck.value().attrs().next().is_some()
+            || !deck.child_elements().eq([p])
+            || ungrouped_text(deck)
+            || !column.child_elements().eq(rows.iter().copied())
+            || !rows.iter().copied().all(plain)
+            || first.text().flat_map(str::chars).nth(511).is_some()
+            || bounded(*first) != self.plain_lead(h, column, p, None)?
+            || !self.permits_verified_preview()
+        {
+            return None;
+        }
+        // A repeated introduction cannot reconcile competing figures or
+        // two editions differing only in a clause of the same sentence.
+        let title = bounded(h);
+        let line = bounded(*first);
+        let key = title_key(&line);
+        if !on_topic(&title_key(&title), &key, true)
+            || !super::corroborated_brief(&title, &title_key(&title), &line, false)
+            || rows[1..]
+                .iter()
+                .any(|r| super::shared_phrase(&key, &title_key(&bounded(*r))))
+            || bounded(rows[1]) == bounded(rows[2])
+        {
+            return None;
+        }
+        self.copies.get_or_init(|| (p.id(), first.id()));
+        Some(())
+    }
+
     // With no selected passages, a visible lead may share a layout with
     // another story. Confirm the plain paragraph itself, never its neighbour.
     fn isolated_lead(&self, h: ElementRef, title: &str) -> Option<String> {
@@ -179,38 +281,10 @@ impl super::Page<'_> {
         let ("data-article-url" | "data-story-url" | "data-post-url", href) = attrs.next()? else {
             return None;
         };
-        let mut marks = column.value().attrs();
-        let ("class" | "id", mark) = marks.next()? else {
-            return None;
-        };
-        let plain = |n: ElementRef| {
-            n.child_elements().next().is_none() && n.value().attrs().next().is_none()
-        };
         if attrs.next().is_some()
-            || marks.next().is_some()
             || children.next().is_some()
-            || article.value().name() != "article"
             || !article.child_elements().eq([h, column])
-            || !matches!(column.value().name(), "div" | "section")
             || !matches!(other.value().name(), "div" | "section" | "article")
-            || !super::layout_label(column, mark)
-            || mark.split(['-', '_']).any(|s| {
-                !super::layout_label(column, s)
-                    && !s.eq_ignore_ascii_case("story")
-                    && !s.eq_ignore_ascii_case("layout")
-            })
-            || [h, p]
-                .iter()
-                .any(|n| !plain(*n) || n.text().flat_map(str::chars).nth(511).is_some())
-            || !super::paragraph(p)
-            || [article, column].iter().any(|n| {
-                n.children()
-                    .any(|c| c.value().as_text().is_some_and(|s| !s.trim().is_empty()))
-            })
-            || article
-                .value()
-                .attrs()
-                .any(|(k, _)| !matches!(k, "dir" | "lang"))
             || other.traverse().nth(2048).is_some()
             || other
                 .child_elements()
@@ -220,21 +294,14 @@ impl super::Page<'_> {
         }
         let request = url::Url::parse(self.url).ok()?;
         let target = request.join(href).ok()?;
-        let line = bounded(p);
-        let root = self.doc.root_element();
-        self.plain_report(h, article, &line, Some(other))?;
-        (href.starts_with('/') || href.starts_with("https://") || href.starts_with("http://"))
-            .then_some(())?;
-        (target.origin() == request.origin()
-            && target.path().trim_end_matches('/') != request.path().trim_end_matches('/')
-            && title == bounded(h)
-            && line.ends_with(crate::SENTENCE_ENDS)
-            && !crate::public_previews::service_prompt(&line)
-            && !crate::non_story::standalone(&line)
-            && self.confirms_lead(title, &line)
-            && !root.descendent_elements().any(embedded::structured_script)
-            && self.permits_label(column))
-        .then_some(line)
+        if !(href.starts_with('/') || href.starts_with("https://") || href.starts_with("http://"))
+            || target.origin() != request.origin()
+            || target.path().trim_end_matches('/') == request.path().trim_end_matches('/')
+            || title != bounded(h)
+        {
+            return None;
+        }
+        self.plain_lead(h, column, p, Some(other))
     }
 
     // One reported paragraph can lose to a longer notice directly after
