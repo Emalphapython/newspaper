@@ -9,6 +9,7 @@ pub mod article_response;
 pub use article_response::{parse_response, parse_with_cache};
 mod body_placement;
 mod collections_report;
+mod dated_rows;
 mod decks;
 pub use archive::archived_body;
 mod competing_panels;
@@ -12569,6 +12570,18 @@ fn parse_page(
                                 og_name.get_or_insert(content);
                             }
                         }
+                        "sup" if chart.is_some() => {
+                            if report_figures::table_citation(
+                                e,
+                                blocks.last(),
+                                passages.last(),
+                                &layout,
+                            )
+                            .is_some()
+                            {
+                                skip = Some(n.id());
+                            }
+                        }
                         "a" => {
                             if let Some(b) = blocks
                                 .last_mut()
@@ -13225,6 +13238,7 @@ fn parse_page(
         _ => None,
     };
     competing_panels::filter(&mut passages, doc, url);
+    let dated = dated_rows::candidate(doc, &passages);
     let mut text = (update_count >= 3)
         .then(|| {
             competing_panels::updates(&passages, doc, url)
@@ -13257,6 +13271,9 @@ fn parse_page(
                 segments,
             )
         });
+    if let Some(grid) = dated {
+        dated_rows::restore(grid, &layout, &mut text, allow_runs);
+    }
     if let Some((lead, update)) = brief {
         if !text.contains(&lead) {
             if !text.is_empty() {

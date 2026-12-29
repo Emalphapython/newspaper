@@ -346,6 +346,63 @@ fn static_total(total: ElementRef, body: &mut String) {
     );
 }
 
+// A footnote is not part of the reported number. Drop the marker before
+// link scoring so a short note survives and "2031." plus "8" stays "2031.".
+pub(super) fn table_citation(
+    marker: ElementRef,
+    block: Option<&super::Block>,
+    prior: Option<&super::Passage>,
+    page: &super::layout_recovery::Page,
+) -> Option<()> {
+    let block = block.filter(|b| b.chart_row && b.paragraph_tag && b.article.is_some())?;
+    let note = marker.parent().and_then(ElementRef::wrap)?;
+    let prefix = block.text.raw().trim_end();
+    let mut children = marker.child_elements();
+    let link = children.next()?;
+    let label = words(link);
+    if note.id() != block.id
+        || block.linked != 0
+        || !prefix.ends_with(super::SENTENCE_ENDS)
+        || !prefix.contains(char::is_alphabetic)
+        || marker
+            .next_siblings()
+            .any(|n| n.value().as_text().is_none_or(|t| !t.trim().is_empty()))
+        || link.value().name() != "a"
+        || children.next().is_some()
+        || link.attr("href")?.strip_prefix('#')?.trim().is_empty()
+        || label.is_empty()
+        || !label.bytes().all(|b| b.is_ascii_digit())
+        || words(marker) != label
+        || super::story_focus::joined_digits(note)
+    {
+        return None;
+    }
+    let figure = note.parent().and_then(ElementRef::wrap)?;
+    let grid = note.prev_siblings().find_map(ElementRef::wrap)?;
+    if figure.value().name() != "figure"
+        || prior?.id != grid.id()
+        || !grid.descendent_elements().any(|n| {
+            n.value().name() == "table"
+                && n.attr("role")
+                    .is_none_or(|v| v.eq_ignore_ascii_case("table"))
+        })
+    {
+        return None;
+    }
+    let region: Vec<_> = figure
+        .descendent_elements()
+        .filter(|n| *n != marker)
+        .collect();
+    (!super::collections_report::disputed_widget(marker, page.url)
+        && region.iter().all(|&e| {
+            !super::story_focus::foreign_report(e, page.url)
+                && !id_or_class(e).any(|s| super::WIDGET.is_match(s))
+        })
+        && super::visible_rows(figure, region, page)
+        && page.permits_recovery())
+    .then_some(())
+}
+
 fn figure(n: ElementRef, body: &mut String) {
     if n.attr("aria-label").is_some()
         || n.child_elements()
