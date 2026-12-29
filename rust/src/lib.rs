@@ -6125,6 +6125,7 @@ fn select_body(
                         })
             })
     });
+    layout.deduplicate_lead(&mut passages);
     responsive::group(&mut passages, doc);
     let article_page = heading.is_some();
     // A compact report may consist entirely of linked entities with
@@ -9334,6 +9335,17 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
     {
         if let Some(text) = public_previews::dispatch(&doc, url, &article.title) {
             article.text = text;
+        }
+    }
+    // Last chances only. A short metadata excerpt must not displace
+    // a complete component, visible report or published post.
+    if article.text.is_empty() && !*recovery_blocked && !*embedded_blocked {
+        if let Some(text) = layout_recovery::Page::new(&doc, url).form_story(&article.title) {
+            article.text = text;
+        } else if markers.article_body {
+            if let Some(body) = embedded::publisher_suffix_body(&doc, url, &article.title) {
+                article.text = public_body(&body, &article.language);
+            }
         }
     }
     if !article.text.is_empty()

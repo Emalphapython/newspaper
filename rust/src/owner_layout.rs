@@ -242,6 +242,14 @@ pub(super) fn disputed_slot(e: ElementRef, url: &str) -> bool {
     conflicting_attributes(e, url) || disputed_region(e, url)
 }
 
+// Independent metadata or postback records may have a different
+// owner from the surrounding page, even when the headings agree.
+pub(super) fn conflicting_record(e: ElementRef, url: &str) -> bool {
+    declared_conflict(e)
+        || disputed_region(e, url)
+        || e.attr("data-post-url").is_some_and(|value| value != url)
+}
+
 fn disputed_region(e: ElementRef, url: &str) -> bool {
     comment_markup(e)
         || ["data-story-url", "data-article-url"]
@@ -389,8 +397,31 @@ pub(super) fn styled_edit(root: ElementRef, region: &[ElementRef]) -> bool {
 // A public preview may be suppressed by a late stylesheet. Do not require
 // every selector in the stylesheet to apply to the proposed text.
 enum Region {
+    ReadingColumn,
     Measurement,
     Header,
+}
+
+pub(super) fn styled_column(root: ElementRef, region: &[ElementRef]) -> bool {
+    uncertain_display(root, region, Region::ReadingColumn)
+}
+
+// A desktop article can be hidden on small screens. Ignore only simple
+// width queries known to be false at a representative desktop width.
+// Unknown conditions and nested selectors keep the normal checks.
+fn narrow_screen(query: &str) -> bool {
+    static MAX_WIDTH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^@media\s*(?:(?:all|screen)\s+and\s*)?",
+            r"(?:\(\s*min-width\s*:\s*0(?:px)?\s*\)\s*and\s*)?",
+            r"\(\s*max-width\s*:\s*([0-9]+)px\s*\)$"
+        ))
+        .unwrap()
+    });
+    MAX_WIDTH
+        .captures(query)
+        .and_then(|m| m[1].parse::<u32>().ok())
+        .is_some_and(|max| max < 1280)
 }
 
 pub(super) fn styled_header(root: ElementRef, region: &[ElementRef]) -> bool {
@@ -428,8 +459,15 @@ fn obscured(style: &str) -> bool {
                 .rsplit([',', '/'])
                 .next()
                 .is_some_and(|alpha| alpha.trim().trim_end_matches('%').parse::<f64>() == Ok(0.)),
-            "color" | "font" | "font-size" | "order" | "text-indent" | "clip"
-            | "flex-direction" => masked(declaration),
+            // A small positive first-line indent is ordinary typesetting.
+            // Reject offsets that could move text out of the visible column.
+            "text-indent" => !v
+                .strip_suffix("em")
+                .and_then(|n| n.parse::<f64>().ok())
+                .is_some_and(|n| (0.0..=3.0).contains(&n)),
+            "color" | "font" | "font-size" | "order" | "clip" | "flex-direction" => {
+                masked(declaration)
+            }
             _ => false,
         }
     })
@@ -500,7 +538,10 @@ fn uncertain_display(root: ElementRef, region: &[ElementRef], kind: Region) -> b
             let Some(selector) = selector.filter(|s| !s.starts_with('@')) else {
                 continue;
             };
-            if rule.is_empty() {
+            if rule.is_empty()
+                || matches!(kind, Region::ReadingColumn)
+                    && matches!(stack.as_slice(), [query] if narrow_screen(query))
+            {
                 continue;
             }
             let generated = matches!(kind, Region::Measurement) && CONTENT.is_match(rule);

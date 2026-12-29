@@ -729,7 +729,7 @@ fn complete_subject(text: &str, title: &str, lead: ElementRef) -> bool {
 }
 
 // A continuation must not switch to a different report or live panel.
-// Consider the proposed grid and its introduction, never page wrappers.
+// Check page labels only when the wrapper itself must prove ownership.
 fn competing_series(label: &str) -> bool {
     static SEPARATE: super::LazyLock<super::Regex> = super::LazyLock::new(|| {
         super::Regex::new(concat!(
@@ -849,6 +849,57 @@ fn measurements(table: ElementRef, context: &str, lead: Option<ElementRef>) -> O
         lines.push(fields.join(" "));
     }
     (lines.len() >= 4 && (lead.is_none() || repeated)).then(|| lines.join("\n"))
+}
+
+// Only a fragment without a page identity of its own can rely on a
+// table to establish ownership. Require dated observations, since an
+// invitation and a list of plan prices also share a name and an amount.
+pub(super) fn standalone_report(
+    wrapper: ElementRef,
+    lead: ElementRef,
+    line: &str,
+    page: &super::layout_recovery::Page,
+) -> Option<()> {
+    fn observation_date(cell: ElementRef) -> bool {
+        let date = words(cell);
+        super::decks::calendar_date(&date).is_some()
+            || date.rsplit_once(' ').is_some_and(|(_, year)| {
+                year.len() == 4
+                    && year.bytes().all(|b| b.is_ascii_digit())
+                    && chrono::NaiveDate::parse_from_str(&date, "%d %B %Y").is_ok()
+            })
+    }
+    let head = page
+        .doc
+        .root_element()
+        .child_elements()
+        .find(|n| n.value().name() == "head")?;
+    let table = wrapper.child_elements().last()?;
+    // A native caption is outside the rows. Only a spanning title takes
+    // the first row in place of a dated observation.
+    let captioned = table
+        .child_elements()
+        .any(|n| n.value().name() == "caption");
+    if head.child_elements().next().is_some()
+        || id_or_class(wrapper).any(competing_series)
+        || !line.ends_with(super::SENTENCE_ENDS)
+        || super::public_previews::service_prompt(line)
+        || table.value().name() != "table"
+        || wrapper
+            .child_elements()
+            .filter(|n| n.value().name() == "table")
+            .nth(1)
+            .is_some()
+        || table
+            .descendent_elements()
+            .take(513)
+            .filter(|n| n.value().name() == "tr")
+            .skip(usize::from(!captioned))
+            .any(|row| !row.child_elements().nth(2).is_some_and(observation_date))
+    {
+        return None;
+    }
+    closing_tables(lead, line, page).map(|_| ())
 }
 
 // Validate each table separately. A trailing recommendation, advertisement

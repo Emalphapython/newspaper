@@ -193,3 +193,89 @@ fn disagreeing_records_and_editorial_notes_interrupt_the_opening() {
         assert_eq!(text(&changed), [FIRST, END].join("\n\n"), "{class}");
     }
 }
+
+#[test]
+fn page_style_names_do_not_cancel_a_verified_fare_rule() {
+    let lead = format!("<div><h1>{TITLE}</h1></div><p>{LEAD}</p>");
+    let bare = page(&lead);
+    for layout in [
+        bare.replace("<main>", "<main class='footer-gap'>"),
+        bare.replace("<main>", "<body class='no-sidebar'><main>"),
+        bare.replace("<main><div>", "<main><div class='has-sidebar-content'>"),
+        bare.replace(
+            &format!("<p>{FIRST}"),
+            &format!("<p class='widget-container'>{FIRST}"),
+        ),
+    ] {
+        assert_eq!(text(&layout), [LEAD, FIRST, END].join("\n\n"));
+        let private = layout.replace(
+            "</title>",
+            "</title><meta name='isAccessibleForFree' content='false'>",
+        );
+        assert_eq!(text(&private), [FIRST, END].join("\n\n"));
+        for css in [
+            "opacity:0",
+            "visibility:hidden",
+            "transform:scale(0)",
+            "color:transparent",
+            "font-size:0",
+        ] {
+            let hidden = format!("<style>main > div > p{{{css}}}</style>{layout}");
+            assert!(!text(&hidden).contains(LEAD), "{css}");
+        }
+        let other = layout.replace(
+            "og:description' content='",
+            "og:description' content='Older ",
+        );
+        assert!(!text(&other).contains(LEAD));
+    }
+}
+
+#[test]
+fn a_superseded_summary_cannot_reintroduce_the_old_terms() {
+    for state in [
+        "stale",
+        "expired",
+        "superseded",
+        "previous-version",
+        "outdated",
+    ] {
+        let html = page(&format!(
+            "<h1>{TITLE}</h1><p class='{state} widget'>{LEAD}</p>"
+        ));
+        assert_eq!(text(&html), [FIRST, END].join("\n\n"), "{state}");
+    }
+}
+
+#[test]
+fn a_corrected_figure_in_the_selected_body_takes_priority() {
+    let summary = page(&format!("<h1>{TITLE}</h1><p class='widget'>{LEAD}</p>"));
+    let corrected="The council corrected the fare to 2.15 per crossing after a decimal error in a previous release.";
+    let example = |line: &str| text(&summary.replace(LEAD, line).replace(FIRST, corrected));
+    // The normal scorer retained both the earlier announcement and the
+    // correction. Keep the complete context when the author supplies it.
+    let previous = "The council originally announced a fare of 8.95 per crossing on the new route.";
+    assert_eq!(example(previous), [previous, corrected, END].join("\n\n"));
+    // A separate unscored summary alone cannot add a competing fare.
+    let standalone = "Ferry fares stood at 8.95 under the initial proposal.";
+    assert_eq!(example(standalone), [corrected, END].join("\n\n"));
+    let unscored = "Passengers aged 16 through 21 qualify for 8.95 rides starting Monday.";
+    assert_eq!(example(unscored), [corrected, END].join("\n\n"));
+
+    let stale = "Passengers aged 16 through 21 qualify for a 70% discount starting Monday.";
+    let discount = |body: &str| text(&summary.replace(LEAD, stale).replace(FIRST, body));
+    for body in [
+        "The council corrected the ferry discount for passengers aged 16 through 21 to 10% after an earlier announcement said 70%.",
+        "The council confirmed that an earlier announcement of 70% was incorrect and that passengers qualify for only 10%.",
+        "The council corrected the ferry discount for passengers aged 16 through 21 to 10 percent after a clerical error in a previous release.",
+    ] {
+        assert_eq!(discount(body), [body, END].join("\n\n"));
+    }
+    // A separate amount and dates do not contradict an agreed discount.
+    let terms = "The council approved a 70% discount for passengers from 2026-01-01 through 2027-06-30 and set an adult fare of $2.15.";
+    assert_eq!(discount(terms), [stale, terms, END].join("\n\n"));
+    let fare = "Passengers aged 16 through 21 qualify for a $7 discount starting Monday.";
+    let revised = "The council approved a $5 discount for passengers for the 2026-27 season, replacing an earlier proposed $7 for the winter.";
+    let html = summary.replace(LEAD, fare).replace(FIRST, revised);
+    assert_eq!(text(&html), [revised, END].join("\n\n"));
+}
