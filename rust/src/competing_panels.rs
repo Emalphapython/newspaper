@@ -95,6 +95,50 @@ fn teaser_list(rows: &[Passage], doc: &scraper::Html) -> bool {
     urls.len() >= 3
 }
 
+// A link stretched over a card can be an empty sibling of its headline.
+// The text scorer would otherwise count every headline as unlinked prose.
+pub(super) fn headline_cards(panel: ElementRef) -> bool {
+    let mut destinations = std::collections::HashSet::new();
+    for card in panel.child_elements() {
+        let Some(href) = card
+            .child_elements()
+            .find(|e| e.value().name() == "a" && e.text().all(|t| t.trim().is_empty()))
+            .and_then(|a| a.attr("href"))
+            .map(str::trim)
+        else {
+            return false;
+        };
+        if !(href.starts_with('/') || href.starts_with("https://") || href.starts_with("http://")) {
+            return false;
+        }
+        let mut headline = false;
+        for e in card.descendent_elements() {
+            let tag = e.value().name();
+            // Keep a numbered report with section headings and footnotes.
+            // A time or byline can also appear in a headline card.
+            if tag == "article"
+                || article_body(e)
+                || tag == "p" && e.text().flat_map(str::chars).nth(39).is_some()
+            {
+                return false;
+            }
+            headline |= super::heading_tag(tag);
+        }
+        if !headline {
+            return false;
+        }
+        if destinations.len() < 3 {
+            destinations.insert(
+                href.split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches('/'),
+            );
+        }
+    }
+    destinations.len() >= 3
+}
+
 // Tabs can put a full methodology or directory next to the report. Only
 // resolve that competition when the one visible headline and substantial
 // reporting are together inside the one selected pane.

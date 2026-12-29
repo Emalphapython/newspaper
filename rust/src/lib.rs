@@ -5815,6 +5815,8 @@ fn confirmed_story(
         let text = normalize(&desc.chars().take(50).collect::<String>()).replace('’', "'");
         text.chars().nth(39).map(|_| text)
     });
+    let cards =
+        std::cell::LazyCell::new(|| element(winner).is_some_and(competing_panels::headline_cards));
     let mut candidate = None;
     for (i, p) in passages.iter().enumerate() {
         if p.score == 0 || p.text.len() < 40 || p.groups.contains(&winner) {
@@ -5824,9 +5826,18 @@ fn confirmed_story(
             continue;
         };
         let node = element(group)?;
-        let target = if p.body == Some(group)
+        // A single paragraph can hold the full report, including line
+        // breaks. Prefer it over a list only when its opening matches.
+        let confirmed_opening = p.paragraph
+            && p.unlinked
+            && p.article == Some(group)
+            && node.value().name() == "article"
+            && *cards
+            && prefix.as_deref().is_some_and(|s| p.text.starts_with(s));
+        let target = if (p.body == Some(group)
             && node.attr("id") == Some("articleBody")
-            && article_body(node)
+            && article_body(node))
+            || confirmed_opening
         {
             group
         } else if let Some(article) = p
