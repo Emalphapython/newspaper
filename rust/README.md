@@ -76,6 +76,17 @@ assert_eq!(article.text, "The market rose again today.");
 assert_eq!(article.publish_date.as_deref(), Some("2024-03-01T00:00:00"));
 ```
 
+Pass correctly decoded HTML whenever possible. Some callers read a legacy
+multibyte response as UTF-8 with Python's `backslashreplace` error handler.
+When both the title and a block of prose consist mostly of byte escapes,
+the parser checks for a consistent encoding declaration in the document
+head. It parses the repaired HTML only when re-encoding the result reproduces
+the original bytes and decoding preserves every ASCII byte. Mixed
+encodings, missing declarations and ambiguous single-byte data can leave
+the original text unchanged. This conservative check can also decline
+Big5 or Shift_JIS text whose multibyte characters consume ASCII bytes.
+Run `cargo test --locked --test legacy_text` for examples.
+
 Use `parse(html, language)` when no URL is available. An empty language uses
 the root HTML language. Unknown languages use English stopwords. The article
 keeps raw date candidates and the resolved ISO 8601 value. The first URL date candidate is checked before metadata. An incomplete or
