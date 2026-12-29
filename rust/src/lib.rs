@@ -1451,7 +1451,9 @@ fn noise(
     if value == "echo_seo_text" && e.value().name() == "section" {
         return true;
     }
-    let story_layout = std::cell::LazyCell::new(|| layout.is_some_and(|page| page.owns_story(e)));
+    let story_layout = std::cell::LazyCell::new(|| {
+        layout.is_some_and(|page| page.owns_story(e) || split_report::marked_wrapper(e, page))
+    });
     NOISE.is_match(value)
         && value.split_ascii_whitespace().any(|token| {
             if (token.len() != value.len() && !NOISE.is_match(token))
@@ -6177,6 +6179,15 @@ fn select_body(
         return String::new();
     };
     let element = |id| doc.tree.get(id).and_then(ElementRef::wrap);
+    let (id, body) = if let Some(primary) = body.and_then(|b| {
+        split_report::primary_body(&passages, element(b)?, element(article?)?, layout)
+    }) {
+        // Do not let same-class grouping reattach the alternate report.
+        passages.retain(|p| p.body != body);
+        (primary, Some(primary))
+    } else {
+        (id, body)
+    };
     // An unmarked panel can accumulate more points than the story. Only
     // reconsider already scored, visible content confirmed by the publisher.
     let (id, article, body) = if article.is_none() && body.is_none() {
@@ -6657,6 +6668,12 @@ fn select_body(
             })
             .map(|p| p.id)
             .collect::<HashSet<_>>()
+    });
+    let continuation = continuation.or_else(|| {
+        if article.is_none() || body.is_some() || page.is_none() {
+            return None;
+        }
+        collections_report::post_widgets(&mut passages, element(id)?, layout, heading?)
     });
     let continuation = continuation.or_else(|| {
         let owner = preferred.filter(|id| article == Some(*id))?;
