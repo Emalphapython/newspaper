@@ -35,6 +35,7 @@ mod reading;
 mod recovery;
 mod render_hint;
 pub use render_hint::{diagnose, should_render, RenderDecision};
+mod report_faq;
 mod report_figures;
 mod report_outline;
 mod responsive;
@@ -1466,7 +1467,7 @@ fn noise(
             if editorial_columns(e, token)
                 || competing_panels::image_tools(e, token)
                 || inline_ad_layout::sharing_columns(e, token)
-                || (layout_recovery::layout_label(token) && *story_layout)
+                || (layout_recovery::layout_label(e, token) && *story_layout)
                 || (token == "byline" && layout.is_some_and(|page| page.reported_credit(e)))
             {
                 return false;
@@ -7186,6 +7187,76 @@ fn select_body(
                 .and_then(next_element)
                 .is_some_and(|list| list.child_elements().next() == Some(item))
     });
+    // A linked description is already selected by marked_supplement.
+    // Keep intervening dates when scoring starts inside or just after
+    // their list. Each row must be an existing visible passage in the winner.
+    let list_start = first_block.and_then(|block| {
+        if first < 3 || !first_passage.unlinked {
+            return None;
+        }
+        let end = match block.value().name() {
+            "li" => first,
+            "p" if first_passage.sentence => first - 1,
+            _ => return None,
+        };
+        let item = element(passages[end].id)?;
+        let list = item.parent().and_then(ElementRef::wrap)?;
+        if !matches!(list.value().name(), "ul" | "ol")
+            || end < first && (next_element(item).is_some() || next_element(list) != Some(block))
+        {
+            return None;
+        }
+        let label = list.prev_siblings().find_map(ElementRef::wrap)?;
+        if !matches!(label.value().name(), "h2" | "h3") || !opening_heading(label) {
+            return None;
+        }
+        let mut earlier = passages[..=end].iter().enumerate().rev();
+        let mut region = vec![list, block];
+        region.extend(label.descendent_elements());
+        for row in std::iter::once(item).chain(item.prev_siblings().filter_map(ElementRef::wrap)) {
+            let (_, line) = earlier.next()?;
+            if row.id() != line.id
+                || !belongs(line)
+                || !line.unlinked
+                || row.value().name() != "li"
+                || row.value().attrs().next().is_some()
+                || row.child_elements().next().is_some()
+                || !line.text.contains(char::is_numeric)
+            {
+                return None;
+            }
+            region.push(row);
+        }
+        let (start, title) = earlier.next()?;
+        let (_, intro) = earlier.next()?;
+        let lead = element(intro.id)?;
+        region.push(lead);
+        if end - start < 2
+            || title.id != label.id()
+            || !belongs(title)
+            || !title.unlinked
+            || !belongs(intro)
+            || !intro.sentence
+            || lead.value().name() != "p"
+            || lead.parent() != list.parent()
+            || !has_itemprop(lead, "description")
+            || !marked_supplement(lead, id, container, true, intro)
+            || !visible_rows(list, region, layout)
+        {
+            return None;
+        }
+        // An unrelated recommendation can be premium. Only an exact
+        // article record can resolve that ambiguity about a visible lead.
+        let allowed = match embedded::matching_report(doc, heading.unwrap_or_default(), layout.url)
+        {
+            embedded::ArticleRecord::Conflict => false,
+            embedded::ArticleRecord::Single(Some(body)) if body.contains(&intro.text) => {
+                layout.permits_reported_list()
+            }
+            _ => layout.permits_recovery(),
+        };
+        allowed.then_some(start)
+    });
     // A wrapped price table may end with a unit ratio and its source.
     let price_unit = passages.get(last + 1).and_then(|note| {
         if !note.unlinked
@@ -7347,6 +7418,17 @@ fn select_body(
         } else {
             node
         };
+        if passage.unlinked
+            && passage.sentence
+            && passage.score > 0
+            && passage.text.chars().nth(59).is_some()
+            && description.as_deref() == Some(passage.text.as_str())
+            && layout
+                .summary_before(passage, node, element(id)?, &passages[first..])
+                .is_some()
+        {
+            return Some(last);
+        }
         // The stopword average cannot confirm an unspaced opening.
         if count == 0
             && named(wrapper, "lead")
@@ -8015,6 +8097,7 @@ fn select_body(
                 && same_story
                 && element(p.id).is_some_and(|e| named(e, "md-block-paragraph"))
             || list_intro && (first - 2..first).contains(&i)
+            || list_start.is_some_and(|start| (start..first).contains(&i))
             || price_unit.is_some() && i == last + 1
             || price_source == Some(p.id) && p.unlinked
                 && ["数据来源：", "資料來源：", "Source:"].iter().any(|s| p.text.starts_with(s))
@@ -9029,6 +9112,17 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             if let Some(stamp) = date {
                 fill_publication(&mut article, stamp);
             }
+        }
+    }
+    if !url.is_empty()
+        && !article.text.is_empty()
+        && html.contains("FAQPage")
+        && !*recovery_blocked
+        && !*embedded_blocked
+    {
+        if let Some(rows) = report_faq::supplement(&doc, url, &article) {
+            article.text.push_str("\n\n");
+            article.text.push_str(&rows);
         }
     }
     if !article.text.is_empty() && markers.editorial_insets {
@@ -11290,6 +11384,85 @@ fn comparison_detail(e: ElementRef) -> bool {
     })
 }
 
+fn visible_rows<'a>(
+    anchor: ElementRef<'a>,
+    mut region: Vec<ElementRef<'a>>,
+    layout: &layout_recovery::Page,
+) -> bool {
+    region.extend(anchor.ancestors().filter_map(ElementRef::wrap));
+    layout.agrees("access", false, |v| matches!(v, "public" | "free"))
+        && !region.iter().any(|e| {
+            collections_report::disputed_widget(*e, layout.url) || story_focus::ambiguous_inline(*e)
+        })
+        && !owner_layout::styled_edit(layout.doc.root_element(), &region)
+}
+
+// A serialized object used as a map key describes a query. Real
+// access flags, including encoded values, still veto the visible list.
+fn list_denied(script: &str) -> bool {
+    static OBJECT_KEY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"[{,]\s*"\{(?:[^"\\{}]|\\")+\}"\s*:\s*\{"#).unwrap());
+    LOCKED.is_match(script)
+        || access_denied(script) && access_denied(&OBJECT_KEY.replace_all(script, " "))
+}
+
+fn blank_row(e: ElementRef) -> bool {
+    e.value().name() == "div"
+        && e.first_child()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|v| v.value().name() == "br" && v.next_sibling().is_none())
+}
+
+// Some editors use unmarked divs as list entries and a div containing
+// just a break as the separator. Follow only the run introduced by a colon.
+fn spaced_item(
+    e: ElementRef,
+    prior: Option<&Passage>,
+    next: &mut Option<NodeId>,
+    layout: &layout_recovery::Page,
+) -> bool {
+    if e.value().attrs().next().is_some() || e.child_elements().next().is_some() {
+        return false;
+    }
+    if *next != Some(e.id())
+        && !prior.is_some_and(|p| {
+            p.score > 0
+                && p.unlinked
+                && p.text.trim_end().ends_with([':', '：'])
+                && e.parent().is_some_and(|n| n.id() == p.id)
+                && e.prev_siblings()
+                    .find_map(ElementRef::wrap)
+                    .is_some_and(|v| v.value().name() == "br")
+        })
+    {
+        return false;
+    }
+    fn adjacent(e: ElementRef) -> Option<ElementRef> {
+        e.next_siblings()
+            .find(|n| {
+                n.value().is_element() || n.value().as_text().is_some_and(|s| !s.trim().is_empty())
+            })
+            .and_then(ElementRef::wrap)
+    }
+    let Some(blank) = adjacent(e).filter(|n| blank_row(*n) && n.value().attrs().next().is_none())
+    else {
+        return false;
+    };
+    // Check the surrounding column and the entire run once, before
+    // carrying context across its separators.
+    if *next != Some(e.id()) {
+        let region = std::iter::once(e)
+            .chain(e.next_siblings().filter_map(ElementRef::wrap))
+            .take_while(|n| n.value().name() == "div" && n.value().attrs().next().is_none())
+            .collect();
+        if !layout.permits_recovery() || !visible_rows(e, region, layout) {
+            return false;
+        }
+    }
+    *next = adjacent(blank).map(|n| n.id());
+    true
+}
+
 fn short_layout_cell(e: ElementRef) -> bool {
     // A formatting div should not erase a short list entry or definition pair.
     if e.parent()
@@ -11310,20 +11483,13 @@ fn short_layout_cell(e: ElementRef) -> bool {
     {
         return true;
     }
-    let blank = |prev: ElementRef| {
-        prev.value().name() == "div"
-            && prev
-                .first_child()
-                .and_then(ElementRef::wrap)
-                .is_some_and(|v| v.value().name() == "br" && v.next_sibling().is_none())
-    };
     e.value().attrs().next().is_none()
         && e.prev_siblings()
             .find_map(ElementRef::wrap)
-            .is_some_and(blank)
+            .is_some_and(blank_row)
         && e.next_siblings()
             .find_map(ElementRef::wrap)
-            .is_some_and(blank)
+            .is_some_and(blank_row)
 }
 
 // Some publishers use article-body for the entire page. Prefer a
@@ -12066,6 +12232,7 @@ fn parse_page(
     let mut passages = Vec::new();
     let mut video_leads = Vec::new();
     let mut schedules = Vec::new();
+    let mut next_row = None;
     let mut paper_abstracts = Vec::new();
     let mut skip = None;
     let mut error_wrapper = false;
@@ -12642,6 +12809,8 @@ fn parse_page(
                                 })
                                 .map(|id| *split_articles.entry(id).or_insert(n.id()))
                                 .or(section);
+                            let plain_opening =
+                                tag == "div" && in_story && layout.plain_opening(e).is_some();
                             let fragmented = tag == "div"
                                 && e.attr("class") == Some("paragraph")
                                 && !h1.is_empty()
@@ -12658,7 +12827,9 @@ fn parse_page(
                                 unlinked_bytes: 0,
                                 list_continues: false,
                                 heading_tag: heading_tag(tag),
-                                paragraph_tag: fragmented || matches!(tag, "p" | "summary"),
+                                paragraph_tag: plain_opening
+                                    || fragmented
+                                    || matches!(tag, "p" | "summary"),
                                 list_item: tag == "li",
                                 linked_heading: heading_tag(tag)
                                     && e.parent()
@@ -12716,7 +12887,14 @@ fn parse_page(
                                             || percentage_label(e)
                                             || review_label(e)
                                             || comparison_detail(e)))
-                                    || (tag == "div" && semantic && short_layout_cell(e))
+                                    || (tag == "div"
+                                        && (semantic && short_layout_cell(e)
+                                            || spaced_item(
+                                                e,
+                                                passages.last(),
+                                                &mut next_row,
+                                                &layout,
+                                            )))
                                     || deck(e)
                                     || image_credit
                                     || named(e, "captionText")
@@ -12733,7 +12911,8 @@ fn parse_page(
                                         && e.parent()
                                             .and_then(ElementRef::wrap)
                                             .is_some_and(|p| named(p, "c-cuerpo"))),
-                                paragraph: fragmented
+                                paragraph: plain_opening
+                                    || fragmented
                                     || pullquote
                                     || (tag == "div"
                                         && e.attr("class") == Some("pictext")
