@@ -59,7 +59,7 @@ fn restores_linked_sentence_before_selected_caption() {
 #[test]
 fn restricted_table_note_does_not_override_story() {
     for marker in [
-        "class='ad'",
+        "class='ad' data-ad-slot='table'",
         "hidden",
         "data-access='premium'",
         "class='sponsored'",

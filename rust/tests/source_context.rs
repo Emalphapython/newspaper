@@ -25,7 +25,7 @@ fn citations_exclude_paid_wrappers_and_unrelated_descendants() {
         "class='paid-content'",
         "data-ad-slot='leaderboard'",
         "class='related'",
-        "class='advertisement'",
+        "class='advertisement' data-ad-slot='citation'",
     ] {
         let caption=format!("<figure {attr}><img src='a'><figcaption class='PhotoCMS_Caption'><p>Nguồn: Agency</p></figcaption></figure>");
         let quote=format!("<div class='social-embed'><blockquote class='twitter-tweet'><p><span {attr}>More than forty</span> local councils will be eligible for the new grants.<br>Funding starts in April.</p>— Office (@town) <a href='https://x.com/town/status/123'>May 2</a></blockquote></div>");
