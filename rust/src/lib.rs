@@ -9129,6 +9129,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             && html.contains("spinner")
             && loading_screen(&doc, &article.text)
         || breadcrumb_only(&doc, &article.text)
+        || (!markers.article_body && story_focus::homepage_card(&doc, url, &article))
     {
         article.text.clear();
     }

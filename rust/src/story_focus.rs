@@ -1715,6 +1715,94 @@ fn linked_destination(request: &url::Url, link: ElementRef) -> Option<url::Url> 
         .then_some(to)
 }
 
+// A permalink can serve the site's front page. Confirm the mismatch
+// independently in both the canonical URL and the Open Graph metadata.
+fn homepage_request(root: ElementRef, url: &str, title: &str) -> Option<url::Url> {
+    let head = root.child_elements().find(|e| e.value().name() == "head")?;
+    let meta = |key| embedded::unique_meta(head, url, key);
+    if meta("og:type")? != "website" || meta("og:site_name")? != title || meta("og:title")? != title
+    {
+        return None;
+    }
+    let home = url::Url::parse(meta("og:url")?).ok()?;
+    let request = url::Url::parse(url).ok()?;
+    let mut canonical = head
+        .child_elements()
+        .filter(|e| e.value().name() == "link" && e.attr("rel") == Some("canonical"));
+    (home.path() == "/"
+        && home.query().is_none()
+        && home.fragment().is_none()
+        && !story_path(&request).is_empty()
+        && request.join(canonical.next()?.attr("href")?).ok()? == home
+        && canonical.next().is_none())
+    .then_some(request)
+}
+
+// A slide caption can outscore all the links. Require the entire result
+// to be the label of a card for another story and preserve actual prose.
+pub(super) fn homepage_card(doc: &Html, url: &str, article: &Article) -> bool {
+    let body = article.text.as_str();
+    if body.is_empty() || body.contains('\n') || url.is_empty() || article.title.is_empty() {
+        return false;
+    }
+    let root = doc.root_element();
+    let title = article.title.as_str();
+    let Some(request) = homepage_request(root, url, title) else {
+        return false;
+    };
+    let mut masthead = false;
+    let mut card = false;
+    let mut headlines = HashSet::new();
+    for e in root.descendent_elements() {
+        let tag = e.value().name();
+        if matches!(tag, "article" | "base") || article_body(e) || named(e, "article-body") {
+            return false;
+        }
+        match tag {
+            "h1" | "title" => {
+                if normalize(&e.text().collect::<String>()) != title {
+                    return false;
+                }
+                masthead |= tag == "h1";
+            }
+            "p" if normalize(&e.text().collect::<String>()).contains(body) => return false,
+            "h2" | "h3" if headlines.len() < 2 => {
+                if let Some(href) = e
+                    .child_elements()
+                    .find(|n| n.value().name() == "a")
+                    .and_then(|a| a.attr("href"))
+                {
+                    headlines.insert(href);
+                }
+            }
+            "a" if std::iter::once(e).chain(e.child_elements()).any(|n| {
+                (n.attr("title") == Some(body) || n.attr("alt") == Some(body)) && !hidden_control(n)
+            }) =>
+            {
+                if std::iter::once(e)
+                    .chain(e.ancestors().filter_map(ElementRef::wrap))
+                    .any(|n| {
+                        matches!(n.value().name(), "template" | "noscript") || hidden_control(n)
+                    })
+                {
+                    continue;
+                }
+                let Some(to) = linked_destination(&request, e) else {
+                    return false;
+                };
+                if story_path(&to).is_empty()
+                    || story_path(&to).rsplit('/').next() == story_path(&request).rsplit('/').next()
+                {
+                    return false;
+                }
+                card = true;
+            }
+            _ => {}
+        }
+    }
+    card && masthead && headlines.len() >= 2
+}
+
 // Some permalinks serve a section template. Confirm the selected text
 // belongs to a different, visibly linked story before replacing it.
 fn identifies_other_story(
