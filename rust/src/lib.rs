@@ -20,6 +20,7 @@ mod fusion_story;
 mod industry_body;
 mod inline;
 mod inline_ad_layout;
+mod legacy_text;
 mod markers;
 mod nuxt_state;
 mod owner_layout;
@@ -8231,8 +8232,16 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
             ..Article::default()
         };
     }
+    let mut doc = Html::parse_document(html);
+    let recovered = legacy_text::recover(&doc, html);
+    let html = if let Some(text) = recovered.as_deref() {
+        drop(doc);
+        doc = Html::parse_document(text);
+        text
+    } else {
+        html
+    };
     let markers = markers::Markers::scan(html);
-    let doc = Html::parse_document(html);
     let recovery_blocked = std::cell::LazyCell::new(|| recovery_locked(&doc, html));
     let embedded_blocked = std::cell::LazyCell::new(|| embedded_restricted(&doc, html));
     let mut article = parse_page(&doc, url, language, &HashSet::new(), false, &|| {
