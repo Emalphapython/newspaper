@@ -308,7 +308,7 @@ fn headline(title: &str, h1: &str, og: &str) -> String {
 
 static NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
- r"(?i)(?:^|[-_\s])(ad|ads|advertisement|comment[s]?|footer|share|social|related|paywall[-_]+(?:paid[-_]?)?offers?|subscribe|articleRegist(?:ration)?|breadcrumb[s]?|menu|byline|newsletter|recommendedlinks|promo|cookie|navigation|story[-_]highlights|postmetadata|series-pagination|episodes[-_]+list|sharetext|resourceToolBar|see-also-links|notification[-_]?popup|loading[-_]indicator|login[-_](?:panel|set|form))(?:$|[-_\s])"
+ r"(?i)(?:^|[-_\s])(comment[s]?|footer|share|social|related|paywall[-_]+(?:paid[-_]?)?offers?|subscribe|articleRegist(?:ration)?|breadcrumb[s]?|menu|byline|newsletter|recommendedlinks|promo|cookie|navigation|story[-_]highlights|postmetadata|series-pagination|episodes[-_]+list|sharetext|resourceToolBar|see-also-links|notification[-_]?popup|loading[-_]indicator|login[-_](?:panel|set|form))(?:$|[-_\s])"
 ).unwrap()
 });
 static CAPTION: LazyLock<Regex> =
