@@ -35,6 +35,7 @@ mod render_hint;
 pub use render_hint::{diagnose, should_render, RenderDecision};
 mod report_figures;
 mod report_outline;
+mod responsive;
 mod split_report;
 mod staged_article;
 mod story_focus;
@@ -6097,6 +6098,7 @@ fn select_body(
                         })
             })
     });
+    responsive::group(&mut passages, doc);
     let article_page = heading.is_some();
     let mut scores = HashMap::new();
     let mut winner = None;
