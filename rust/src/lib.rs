@@ -20,8 +20,10 @@ mod fusion_story;
 mod industry_body;
 mod inline;
 mod inline_ad_layout;
+mod layout_recovery;
 mod legacy_text;
 mod markers;
+mod non_story;
 mod nuxt_state;
 mod owner_layout;
 mod panel_displacement;
@@ -1359,7 +1361,13 @@ fn publication_conflict(e: ElementRef, denied: &mut Option<bool>) -> bool {
 
 // The caller passes a value from id_or_class(e), so each token already
 // belongs to this element. Only class-specific rules need to check its source.
-fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
+fn noise(
+    e: ElementRef,
+    value: &str,
+    retry: bool,
+    branding: bool,
+    layout: Option<&layout_recovery::Page<'_>>,
+) -> bool {
     if value.contains("author__bio-wrapper")
         && named(e, "author__bio-wrapper")
         && e.child_elements().any(|c| named(c, "author__biography"))
@@ -1443,6 +1451,7 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
     if value == "echo_seo_text" && e.value().name() == "section" {
         return true;
     }
+    let story_layout = std::cell::LazyCell::new(|| layout.is_some_and(|page| page.owns_story(e)));
     NOISE.is_match(value)
         && value.split_ascii_whitespace().any(|token| {
             if (token.len() != value.len() && !NOISE.is_match(token))
@@ -1455,6 +1464,8 @@ fn noise(e: ElementRef, value: &str, retry: bool, branding: bool) -> bool {
             if editorial_columns(e, token)
                 || competing_panels::image_tools(e, token)
                 || inline_ad_layout::sharing_columns(e, token)
+                || (layout_recovery::layout_label(token) && *story_layout)
+                || (token == "byline" && layout.is_some_and(|page| page.reported_credit(e)))
             {
                 return false;
             }
@@ -2274,7 +2285,7 @@ fn hidden(
     retry: bool,
     branding: bool,
 ) -> bool {
-    e.value().name() == "svg" || hidden_except_svg(e, in_story, segments, retry, branding)
+    e.value().name() == "svg" || hidden_except_svg(e, in_story, segments, retry, branding, None)
 }
 
 // Preserve explicit line breaks without splitting words at inline formatting.
@@ -2324,11 +2335,7 @@ fn declared_free_region(region: ElementRef<'_>) -> Option<&str> {
             .last()?
             .descendants()
             .filter_map(ElementRef::wrap)
-            .any(|e| {
-                access_marker(e)
-                    || (e.value().name() == "script"
-                        && e.text().any(|s| access_denied(s) || LOCKED.is_match(s)))
-            })
+            .any(|e| access_marker(e) || script_denies_access(e))
         || article
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -2734,6 +2741,7 @@ fn hidden_except_svg(
     segments: &HashSet<&str>,
     retry: bool,
     branding: bool,
+    layout: Option<&layout_recovery::Page<'_>>,
 ) -> bool {
     let tag = e.value().name();
     if (tag == "table" && headline_feed(e)) || (heading_tag(tag) && slide_control(e)) {
@@ -2763,7 +2771,8 @@ fn hidden_except_svg(
     if attrs.declared_promotion
         || attrs.withheld
         || owner_layout::separate_panel(e, &attrs, !segments.is_empty())
-        || (tag == "article" && (attrs.paid_block || named(e, "related")))
+        || (tag == "article" && (attrs.paid_block
+            || (named(e, "related") && !layout.is_some_and(|page| page.owns_story(e)))))
         || (tag == "p" && attrs.class.is_some_and(|class| owner_layout::print_notice(e, class)))
         // Only a legal or consent dialog is safe to discard solely from
         // its modal identifier. Some readers display a story in a modal.
@@ -3065,7 +3074,7 @@ fn hidden_except_svg(
                     || promotional_callout(e)
                     || comment_policy(e)
                     || id_or_class(e).any(|v| {
-                        noise(e, v, retry, branding)
+                        noise(e, v, retry, branding, layout)
                             || (CAPTION.is_match(v)
                                 && !(tag == "aside" && in_story)
                                 && !matches!(tag, "figure" | "figcaption" | "caption")
@@ -5384,7 +5393,7 @@ fn inline_chart_data(panel: ElementRef) -> Option<String> {
         return None;
     }
     let empty = HashSet::new();
-    let visible = |e| !hidden_except_svg(e, true, &empty, false, false) && !access_marker(e);
+    let visible = |e| !hidden_except_svg(e, true, &empty, false, false, None) && !access_marker(e);
     if !visible(panel) || !next_element(panel).is_some_and(|p| p.value().name() == "p") {
         return None;
     }
@@ -5465,7 +5474,7 @@ fn bar_labels(heading: ElementRef, text: &str) -> Option<String> {
         return None;
     }
     let empty = HashSet::new();
-    let visible = |e| !hidden_except_svg(e, true, &empty, false, false);
+    let visible = |e| !hidden_except_svg(e, true, &empty, false, false, None);
     let svg = figure
         .child_elements()
         .filter(|e| e.value().name() == "div" && visible(*e))
@@ -6063,13 +6072,14 @@ fn paired_column(winner: ElementRef, completed: &HashSet<&str>) -> Option<NodeId
 
 fn select_body(
     mut passages: Vec<Passage>,
-    doc: &Html,
+    layout: &layout_recovery::Page<'_>,
     retry: bool,
     heading: Option<&str>,
     preferred: Option<NodeId>,
     page: Option<(ElementRef, &str)>,
     completed: &HashSet<&str>,
 ) -> String {
+    let doc = layout.doc;
     // A list of clipped stories can collectively outscore a full article.
     // Require a separate linked heading in the same list item.
     passages.retain(|p| {
@@ -6627,6 +6637,7 @@ fn select_body(
         let owner = preferred.filter(|id| article == Some(*id))?;
         split_report::continuation(&passages, doc, owner, heading?, page?.1)
     });
+    let continuation = continuation.or_else(|| split_report::sections(&passages, id, layout));
     let belongs = |p: &Passage| {
         if continuation.as_ref().is_some_and(|set| set.contains(&p.id)) {
             return true;
@@ -7286,6 +7297,14 @@ fn select_body(
         } else {
             node
         };
+        // The stopword average cannot confirm an unspaced opening.
+        if count == 0
+            && named(wrapper, "lead")
+            && layout_recovery::adjacent_lead(wrapper, passage, &passages[first..], id).is_some()
+            && layout.permits_recovery()
+        {
+            return Some(last);
+        }
         if story_article.is_none()
             || wrapper.value().name() != "div"
             || wrapper.parent()?.id() != container?
@@ -9155,6 +9174,7 @@ fn parse_inner(html: &str, url: &str, language: &str, links: Option<&mut Vec<Str
         || challenge
         || masked_quotes_only(&article.text)
         || notice_only(&article.text)
+        || non_story::standalone(&article.text)
         || interstitial(&article.text)
         || (article.text.ends_with("...") || article.text.ends_with('…'))
             && html.contains("spinner")
@@ -10478,6 +10498,10 @@ fn access_marker(e: ElementRef) -> bool {
 static LOCKED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:(?:isLocked|locked|isPaid|requiresSubscription|isPaywalled)[\\'"]*\s*:\s*[\\'"]*(?:true|1)|accessLevel[\\'"]*\s*:\s*[\\'"]*(?:paid|locked|subscribers?|restricted|premium|members?))\b"#).unwrap()
 });
+fn script_denies_access(e: ElementRef) -> bool {
+    e.value().name() == "script" && e.text().any(|s| access_denied(s) || LOCKED.is_match(s))
+}
+
 fn recovery_locked(doc: &Html, html: &str) -> bool {
     (LOCKED.is_match(html) && !stream::only_listing_locks(doc, html, &LOCKED))
         || doc
@@ -10645,6 +10669,8 @@ fn notice_only(text: &str) -> bool {
             r"(?: to (?:get|receive) (?:the latest (?:market )?news(?: delivered (?:straight )?to your inbox)?|(?:exclusive )?(?:discounts|offers)(?: and [\p{L} ]{1,40})?))?",
             r"|subscribe to receive (?:these )?updates in your inbox(?: every morning)?",
             r"|(?:subscribe|sign up) now",
+            r"|(?:please )?(?:log in|sign in|subscribe|register) to (?:continue reading|read)(?: (?:this|the) (?:article|story))?(?: on our (?:site|website))?",
+            r"|(?:you can )?register for a (?:free )?account(?: using the email address you used to subscribe)?",
             r"|abonnieren sie unsere (?:IT-)?newsletter(?: und verpassen sie keine aktuellen nachrichten(?: aus der branche)?)?",
             r"|abonnez-vous à notre newsletter",
             r"|suscríbete a nuestro boletín(?: gratuito)?(?: para recibir las últimas noticias(?: de los mercados)?(?: en tu correo electrónico)?)?",
@@ -11900,6 +11926,10 @@ fn parse_page(
     allow_runs: &dyn Fn() -> bool,
 ) -> Article {
     let root = doc.root_element();
+    // A hidden subscription widget does not withhold its public neighbours.
+    // Reconsider a label only during the main walk, where each child still
+    // has to pass visibility checks and a declared page lock takes priority.
+    let layout = layout_recovery::Page::new(doc, url);
     let meta_lang = metadata_language(root);
     let lang = if language.is_empty() {
         meta_lang.as_deref().unwrap_or("en")
@@ -12062,7 +12092,9 @@ fn parse_page(
                         }
                     }
                     if (tag == "div" && publication_conflict(e, &mut access_denied))
-                        || hidden(e, in_story, segments, retry, false)
+                        || (tag == "article" && layout_recovery::competing_article(e, url))
+                        || tag == "svg"
+                        || hidden_except_svg(e, in_story, segments, retry, false, Some(&layout))
                         || (tag == "p" && (named(e, "copyright-pc") || named(e, "ai_tags_tips")))
                         || (retry
                             && (matches!(tag, "aside" | "footer")
@@ -12899,6 +12931,10 @@ fn parse_page(
                 .or_else(|| competing_panels::stream_lead(&passages, doc, url, &headings, &title))
         })
         .flatten()
+        .or_else(|| {
+            layout_recovery::brief_column(&passages, root, &headings, &title, url)
+                .filter(|_| allow_runs() && layout.permits_recovery())
+        })
         .unwrap_or_else(|| {
             // Several posts can each have their own publication time. Only
             // a verified live stream takes priority over the page headline.
@@ -12911,7 +12947,7 @@ fn parse_page(
             });
             select_body(
                 passages,
-                doc,
+                &layout,
                 retry,
                 (article_page && !h1.is_empty()).then_some(&h1),
                 preferred,
@@ -12929,6 +12965,7 @@ fn parse_page(
         &title,
         &mut text,
         segments,
+        &layout,
     );
     remove_app_pitch(&mut text);
     // Some pages put a channel promotion and a breadcrumb after the
@@ -13184,7 +13221,7 @@ fn linked_headline_ticker_is_not_reporting() {
     let excluded = |html: &str| {
         let doc = Html::parse_fragment(html);
         let node = doc.root_element().child_elements().next().unwrap();
-        noise(node, node.attr("class").unwrap(), false, false)
+        noise(node, node.attr("class").unwrap(), false, false, None)
     };
     let links = "<a href='/latest'>Latest</a><time>12:15</time><a href='/river'>Flood alert</a>";
     for class in ["news-ticker", "site_ticker compact", "ticker"] {

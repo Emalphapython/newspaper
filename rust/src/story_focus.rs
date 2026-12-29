@@ -313,12 +313,16 @@ pub(super) fn page_article<'a>(
     }) {
         return None;
     }
-    // A longer copy of the same story can share its opening with a preview.
+    // A separate edition can repeat background verbatim. A shared lead,
+    // an extended second paragraph or the page description still vetoes
+    // replacing a longer copy with a preview.
+    let edition = std::cell::LazyCell::new(|| linked_edition(root, owner, name, address));
     if rows.iter().any(|p| {
         p.article.is_some()
             && p.article != Some(owner.id())
             && (p.text.starts_with(&lead.text)
-                || p.text.starts_with(&second.text)
+                || (p.text.starts_with(&second.text)
+                    && (p.text != second.text || p.article != *edition))
                 || (p.text.chars().nth(39).is_some() && description == Some(p.text.as_str())))
             && !doc
                 .tree
@@ -343,6 +347,34 @@ pub(super) fn page_article<'a>(
         }
     }
     Some((owner.id(), name))
+}
+
+// Require the sibling's own opening headline to link this exact title
+// elsewhere. A reference inside the prose cannot identify its owner.
+fn linked_edition(root: ElementRef, owner: ElementRef, name: &str, url: &str) -> Option<NodeId> {
+    let parent = owner.parent().and_then(ElementRef::wrap)?;
+    let mut peers = parent
+        .child_elements()
+        .filter(|n| *n != owner && n.value().name() == "article");
+    let peer = peers.next()?;
+    if peers.next().is_some() {
+        return None;
+    }
+    let mut opening = peer
+        .descendent_elements()
+        .filter(|e| *e != peer)
+        .take_while(|n| n.value().name() != "p")
+        .filter(|n| matches!(n.value().name(), "a" | "article" | "h1"));
+    let link = opening.next()?;
+    let heading = link.parent().and_then(ElementRef::wrap)?;
+    (link.value().name() == "a"
+        && opening.next().is_none()
+        && heading_tag(heading.value().name())
+        && heading.parent()?.id() == peer.id()
+        && normalize(&heading.text().collect::<String>()) == name
+        && corroborating_node(heading, url, false)
+        && links_elsewhere(root, heading, name, url))
+    .then_some(peer.id())
 }
 
 // The owner can wrap a headline, a deck and a photo around a nested

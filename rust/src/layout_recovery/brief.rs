@@ -1,0 +1,210 @@
+//! Short reports that occupy a single column. A heading and its own
+//! paragraphs must agree before a competing column can be set aside.
+use super::{
+    body, bounded, cjk, comment_markup, confirmed, disputed, furniture, heading_tag, label,
+    on_topic, title_key, unlinked,
+};
+use crate::{embedded, owner_layout, Passage};
+use scraper::ElementRef;
+
+pub(crate) fn brief_column(
+    rows: &[Passage],
+    root: ElementRef,
+    headings: &[ElementRef],
+    title: &str,
+    url: &str,
+) -> Option<String> {
+    let [h] = headings else { return None };
+    let owner = h.parent().and_then(ElementRef::wrap)?;
+    let page = owner.parent().and_then(ElementRef::wrap)?;
+    if rows.len() > 128
+        || !matches!(owner.value().name(), "div" | "section" | "main")
+        || owner.child_elements().next()? != *h
+        || !(page.value().name() == "body"
+            || page.value().name() == "div"
+                && page.parent()?.value().as_element()?.name() == "body")
+    {
+        return None;
+    }
+    let mut peers = page
+        .child_elements()
+        .filter(|e| *e != owner && !furniture(*e));
+    let peer = peers.next();
+    if peers.next().is_some()
+        || peer.is_some_and(|p| {
+            !p.child_elements()
+                .next()
+                .is_some_and(|n| n.value().name() == "h2")
+        })
+        || owner.traverse().nth(128).is_some()
+    {
+        return None;
+    }
+    // Allow a publisher suffix. Do not resolve conflicting headlines by
+    // stripping away significant punctuation, numbers or combining marks.
+    let name = bounded(*h);
+    let suffix = title.strip_prefix(&name)?.trim_start();
+    if !suffix.is_empty() && !suffix.starts_with(['|', '-', '–', '—', '»', '·'])
+        || embedded::unique_meta(root, url, "og:title")? != name
+        || embedded::conflicting_url(root, url)
+        || owner
+            .ancestors()
+            .chain(owner.descendants())
+            .filter_map(ElementRef::wrap)
+            .any(|n| {
+                owner_layout::uncertain_source(n, url)
+                    || n.attr("data-story-url").is_some_and(|v| v != url)
+                    || comment_markup(n)
+                    || label(n, &["teaser", "summary", "card", "preview"])
+                    || matches!(n.value().name(), "article" | "figure")
+                    || heading_tag(n.value().name())
+            })
+    {
+        return None;
+    }
+    let key = confirmed(*h)?;
+    let mut lines = Vec::new();
+    let mut parents = Vec::new();
+    for p in rows.iter().filter(|p| p.groups.contains(&owner.id())) {
+        if !p.paragraph || !p.unlinked || p.score == 0 || p.text.len() > 1024 {
+            return None;
+        }
+        parents.push(p.groups.first()?);
+        lines.push(p.text.clone());
+    }
+    if lines.is_empty() {
+        // Short unspaced sentences in bare divs do not reach paragraph
+        // scoring. Only read direct plain text, never a nested or hidden node.
+        for n in owner.child_elements().skip(1) {
+            if n.value().name() != "div"
+                || n.value().attrs().next().is_some()
+                || n.child_elements().next().is_some()
+            {
+                return None;
+            }
+            let text = bounded(n);
+            if text.chars().nth(39).is_some() || text.chars().filter(|c| cjk(*c)).nth(11).is_none()
+            {
+                return None;
+            }
+            lines.push(text);
+        }
+    } else if owner
+        .descendent_elements()
+        .filter(|e| e.value().name() == "p")
+        .count()
+        != lines.len()
+        || peer.is_none() && parents.windows(2).all(|p| p[0] == p[1])
+    {
+        // Leave ordinary unsplit paragraphs with the normal scorer.
+        return None;
+    }
+    if !(2..=4).contains(&lines.len())
+        || lines[0] == lines[1]
+        || lines.iter().any(|s| {
+            !s.ends_with(crate::SENTENCE_ENDS)
+                || s.ends_with("...")
+                || crate::standalone_widget(s)
+                || crate::non_story::standalone(s)
+        })
+    {
+        return None;
+    }
+    let mut text = lines.join("\n\n");
+    let opening = title_key(&lines.join(" "));
+    if !on_topic(&key, &opening, true) {
+        return None;
+    }
+    let outside = rows
+        .iter()
+        .filter(|p| p.score > 0 && !p.groups.contains(&owner.id()));
+    match peer {
+        Some(p) => {
+            let content = peer_content(p, root, outside, &lines, &key)?;
+            // A subheading can introduce another aspect of the same story,
+            // without repeating the opening. Favour document order within a
+            // declared body or contiguous unmarked sections with a shared
+            // headline stem. Otherwise require two corroborating lines.
+            let continuation = body(page)
+                || (owner.value().attrs().next().is_none()
+                    && p.value().attrs().next().is_none()
+                    && key.split_whitespace().any(|word| {
+                        let stem = word.chars().take(6).collect::<String>();
+                        stem.chars().count() == 6
+                            && content.split_whitespace().any(|w| w.starts_with(&stem))
+                    }))
+                || (lines
+                    .iter()
+                    .take(2)
+                    .all(|s| on_topic(&title_key(s), &content, true))
+                    && (key.chars().any(cjk) || super::shared_phrase(&opening, &content)));
+            if crate::next_element(owner) == Some(p)
+                && owner.value().name() == p.value().name()
+                && !owner_layout::uncertain_source(p, url)
+                && p.attr("data-story-url").is_none_or(|v| v == url)
+                && !label(p, &["card", "teaser", "preview"])
+                && continuation
+            {
+                // Keep only the already visible heading and its direct, scored
+                // paragraphs. A nested panel cannot inherit this connection.
+                let mut passages = rows.iter().filter(|row| row.groups.contains(&p.id()));
+                for (i, n) in p.child_elements().enumerate() {
+                    let row = passages.next()?;
+                    if row.id != n.id()
+                        || !row.unlinked
+                        || i > 0 && (row.score == 0 || !super::prose(n))
+                    {
+                        return None;
+                    }
+                    text.push_str("\n\n");
+                    text.push_str(&row.text);
+                }
+            }
+        }
+        None if outside.count() != 0 => return None,
+        None => (),
+    }
+    Some(text)
+}
+
+// An ordinary subheading is not a story boundary. Check the second
+// column against its own headline and against the primary report.
+fn peer_content<'a>(
+    peer: ElementRef,
+    root: ElementRef,
+    outside: impl Iterator<Item = &'a Passage>,
+    lines: &[String],
+    key: &str,
+) -> Option<String> {
+    let other = peer.child_elements().next()?;
+    if !matches!(peer.value().name(), "article" | "div" | "section")
+        || body(peer)
+        || peer.child_elements().any(body)
+        || disputed(peer)
+        || !unlinked(other)
+    {
+        return None;
+    }
+    let other_key = title_key(&bounded(other));
+    other_key.chars().nth(5)?;
+    let description = crate::open_graph(root, "og:description");
+    let mut prose = Vec::new();
+    for p in outside {
+        if p.body.is_some()
+            || !p.groups.contains(&peer.id())
+            || description == Some(p.text.as_str())
+            || lines.iter().any(|line| p.text.contains(line))
+        {
+            return None;
+        }
+        if p.id != other.id() && p.unlinked && p.sentence && p.paragraph && prose.len() < 6 {
+            prose.push(p.text.chars().take(256).collect::<String>());
+        }
+    }
+    let content = title_key(&prose.join(" "));
+    (prose.len() >= 2
+        && on_topic(&other_key, &content, true)
+        && !on_topic(key, &other_key, true)
+        && !on_topic(key, &content, true))
+    .then_some(content)
+}

@@ -70,6 +70,101 @@ fn context_prose(
     };
     (t.chars().nth(minimum - 1).is_some() && t.len() < 3000).then_some(t)
 }
+
+// A standfirst can sit outside the article. Anchor it to both the visible
+// headline and the first two selected paragraphs before restoring it.
+fn detached_lead(
+    h: ElementRef,
+    title: &str,
+    text: &str,
+    segments: &HashSet<&str>,
+    page: &super::layout_recovery::Page<'_>,
+) -> Option<String> {
+    let url = page.url;
+    let parent = h.parent().and_then(ElementRef::wrap)?;
+    let mut lead = next_element(h)?;
+    if lead.value().name() == "time" && lead.attr("datetime").is_some() {
+        lead = next_element(lead)?;
+    }
+    if lead.value().name() != "div" || parent.child_elements().next()? != h {
+        return None;
+    }
+    let intro = parent.value().name() == "div" && named(lead, "intro");
+    let body = if (intro || parent.value().name() == "header") && next_element(lead).is_none() {
+        next_element(parent)?
+    } else if parent.value().name() == "main"
+        && named(lead, "standfirst")
+        && lead.child_elements().map(|n| n.value().name()).eq(["p"])
+    {
+        next_element(lead)?
+    } else {
+        return None;
+    };
+    let main = body.parent().and_then(ElementRef::wrap)?;
+    let following = next_element(body);
+    if main.value().name() != "main"
+        || parent != main && main.child_elements().next()? != parent
+        || body.value().name() != "article"
+        || following.is_some_and(|n| n.value().name() != "aside" || next_element(n).is_some())
+        || [main, parent].iter().any(|n| {
+            n.children()
+                .any(|c| c.value().as_text().is_some_and(|s| !s.trim().is_empty()))
+        })
+    {
+        return None;
+    }
+    let mut paragraphs = body.child_elements();
+    let mut selected = text.split("\n\n");
+    for p in [paragraphs.next()?, paragraphs.next()?] {
+        if p.value().name() != "p" || context_line(p, segments, 24)? != selected.next()? {
+            return None;
+        }
+    }
+    let after_opening = paragraphs.next().or(following);
+    let line = checked_prose(lead, segments, 40)?;
+    if !line.ends_with(super::SENTENCE_ENDS)
+        || line.ends_with("...")
+        || main
+            .ancestors()
+            .chain(main.descendants())
+            .filter_map(ElementRef::wrap)
+            .take_while(|n| Some(*n) != after_opening)
+            .any(|n| {
+                super::owner_layout::uncertain_source(n, url)
+                    || super::owner_layout::comment_markup(n)
+                    || n.attr("data-story-url").is_some_and(|v| v != url)
+                    || n.attr("data-author").is_some()
+            })
+    {
+        return None;
+    }
+    let root = page.doc.root_element();
+    let heading = checked_prose(h, segments, 6)?;
+    let matches_title = |name: &str| page.matches_heading(&heading, name);
+    if !matches_title(title)
+        || intro
+            && !super::layout_recovery::on_topic(
+                &super::title_key(&heading),
+                &super::title_key(&line),
+                true,
+            )
+        || super::embedded::conflicting_url(root, url)
+        || !page.permits_recovery()
+    {
+        return None;
+    }
+    // An unmarked header needs independent confirmation. A marked intro
+    // can instead corroborate the headline in the visible opening itself.
+    if !page.agrees("og:title", false, matches_title)
+        || !page.agrees("og:description", parent.value().name() == "header", |s| {
+            s == line
+        })
+    {
+        return None;
+    }
+    Some(line)
+}
+
 pub(super) fn restore(
     headings: &[ElementRef],
     summaries: &[ElementRef],
@@ -77,6 +172,7 @@ pub(super) fn restore(
     title: &str,
     text: &mut String,
     segments: &HashSet<&str>,
+    page: &super::layout_recovery::Page<'_>,
 ) {
     if text.is_empty() {
         return;
@@ -128,6 +224,7 @@ pub(super) fn restore(
                         })
                     })
         }),
+        ([h], [], _) => detached_lead(*h, title, text, segments, page),
         _ => None,
     };
     let lead = match headings {
