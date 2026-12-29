@@ -2,6 +2,189 @@
 use super::{normalize, open_graph};
 use scraper::ElementRef;
 
+// Distinguish a whole-page layout from the controls it contains. Require
+// one matching headline, then either a complete page frame or independent
+// evidence of the lead. Visibility rules still apply to each child.
+pub(super) fn story_layout(e: ElementRef, token: &str) -> bool {
+    if !matches!(e.value().name(), "section" | "div") {
+        return false;
+    }
+    let outer = e.value().name() == "div"
+        && e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .take(2)
+            .take_while(|p| matches!(p.value().name(), "div" | "body"))
+            .any(|p| p.value().name() == "body");
+    if token == "navigation" {
+        if !outer || !e.child_elements().any(|n| n.value().name() == "main") {
+            return false;
+        }
+    } else {
+        let rest = token
+            .strip_suffix("-menu")
+            .or_else(|| token.strip_suffix("_menu"))
+            .or_else(|| token.strip_prefix("menu-"))
+            .or_else(|| token.strip_prefix("menu_"))
+            .or_else(|| token.strip_prefix("footer-").filter(|_| outer));
+        if !rest
+            .is_some_and(|s| !s.is_empty() && !super::NOISE.is_match(s.trim_start_matches("menu-")))
+            || e.attr("role")
+                .is_some_and(|r| !matches!(r, "main" | "article" | "region"))
+        {
+            return false;
+        }
+    }
+    if !outer
+        && (!e
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|p| matches!(p.value().name(), "main" | "article"))
+            || e.descendent_elements().any(|n| {
+                matches!(
+                    n.value().name(),
+                    "nav" | "form" | "aside" | "article" | "li"
+                )
+            }))
+    {
+        return false;
+    }
+    if !e.descendent_elements().any(|n| n.value().name() == "h1") {
+        return false;
+    }
+    let Some(root) = e.ancestors().filter_map(ElementRef::wrap).last() else {
+        return false;
+    };
+    let Some(title) = open_graph(root, "og:title") else {
+        return false;
+    };
+    let mut headings = root
+        .descendent_elements()
+        .filter(|h| h.value().name() == "h1");
+    let Some(h) = headings.next() else {
+        return false;
+    };
+    if headings.next().is_some()
+        || !h.ancestors().any(|a| a.id() == e.id())
+        || super::hidden(h, true, &Default::default(), false, false)
+        || h.ancestors()
+            .filter_map(ElementRef::wrap)
+            .take_while(|a| *a != e)
+            .any(super::unrelated_detail)
+        || super::article_access(e, None) == Some(false)
+    {
+        return false;
+    }
+    let headline = |s: &str| {
+        super::title_key(if outer {
+            s
+        } else {
+            s.split_once(" - ").map_or(s, |(_, t)| t)
+        })
+    };
+    let key = headline(title);
+    if key.chars().nth(24).is_none()
+        || key != headline(&normalize(&h.text().collect::<String>()))
+        || outer && open_graph(root, "og:type") != Some("article")
+    {
+        return false;
+    }
+    if token == "navigation" {
+        let mut mains = e.child_elements().filter(|n| n.value().name() == "main");
+        return mains
+            .next()
+            .is_some_and(|main| h.ancestors().any(|p| p.id() == main.id()))
+            && mains.next().is_none()
+            && e.child_elements().any(|n| n.value().name() == "header")
+            && e.child_elements().any(|n| n.value().name() == "footer");
+    }
+    corroborated_prose(e, root, h, outer)
+}
+
+fn corroborated_prose(e: ElementRef, root: ElementRef, h: ElementRef, outer: bool) -> bool {
+    let Some(description) = root
+        .descendent_elements()
+        .find(|n| n.value().name() == "meta" && n.attr("name") == Some("description"))
+        .and_then(|n| n.attr("content"))
+        .or_else(|| open_graph(root, "og:description"))
+    else {
+        return false;
+    };
+    let key = |s: &str| super::title_key(s).replace(' ', "");
+    let intro = key(description);
+    if intro.chars().nth(49).is_none() {
+        return false;
+    }
+    if outer {
+        let mut opening = String::new();
+        let mut count = 0;
+        for p in
+            e.descendent_elements()
+                .skip_while(|x| *x != h)
+                .filter(|p| p.value().name() == "p")
+                .take(16)
+                .filter(|p| {
+                    !super::hidden_control(*p)
+                        && !p.ancestors().filter_map(ElementRef::wrap).any(|a| {
+                            matches!(a.value().name(), "nav" | "aside" | "footer" | "form")
+                        })
+                })
+        {
+            let line = key(&p.text().collect::<String>());
+            count += usize::from(line.chars().nth(49).is_some());
+            opening.push_str(&line);
+        }
+        return count >= 2 && opening.contains(&intro.chars().take(50).collect::<String>());
+    }
+    let mut prose = e.descendent_elements().filter(|p| {
+        p.value().name() == "p"
+            && !p.descendent_elements().any(|n| n.value().name() == "a")
+            && p.text().flat_map(str::chars).nth(69).is_some()
+    });
+    let Some(first) = prose.next() else {
+        return false;
+    };
+    key(&first.text().collect::<String>()).starts_with(&intro)
+        && prose.any(|p| p.parent() == first.parent())
+}
+
+// An isolated paywall may contain a second story. In a reading column,
+// the same class can wrap the visible text itself. The ordinary access
+// checks still run for each paragraph, including any gated continuation.
+pub(super) fn separate_panel(
+    e: ElementRef,
+    attrs: &super::VisibilityAttrs,
+    streamed: bool,
+) -> bool {
+    let tag = e.value().name();
+    if !matches!(tag, "div" | "main" | "article") {
+        return false;
+    }
+    [attrs.id, attrs.class]
+        .into_iter()
+        .flatten()
+        .flat_map(str::split_ascii_whitespace)
+        .any(|v| match v {
+            "premium" => true,
+            "widget" | "recommended" | "teaser" => e
+                .child_elements()
+                .any(|c| matches!(c.value().name(), "main" | "article")),
+            "paywall" if !streamed => {
+                if tag == "main" || attrs.id == Some("paywall") {
+                    return true;
+                }
+                let in_column = e
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|a| matches!(a.value().name(), "article" | "main" | "section"));
+                let preview = tag == "article"
+                    && e.child_elements().any(|h| h.value().name() == "h1")
+                    && e.child_elements().any(|p| p.value().name() == "p");
+                !in_column && !preview
+            }
+            _ => false,
+        })
+}
+
 // A headline linking out to another page can introduce a recommendation
 // even if the link itself was dropped from the scored paragraphs.
 pub(super) fn linked_heading(e: ElementRef) -> bool {
@@ -244,6 +427,24 @@ pub(super) fn copyright_notice(e: ElementRef) -> bool {
     e.child_elements().next().is_some()
         && e.child_elements().all(|p| {
             p.value().name() == "p" && p.value().classes().any(|s| s.contains("_copyRight"))
+        })
+}
+
+// A rights footer can be the only paragraph in the print version of a
+// page. Do not treat a responsive paragraph, or a report about copyright,
+// as a legal notice simply because it uses a visibility utility.
+pub(super) fn print_notice(e: ElementRef, class: &str) -> bool {
+    class.contains("print:")
+        && super::named(e, "hidden")
+        && super::named(e, "print:block")
+        && !class.split_ascii_whitespace().any(|s| {
+            s.split_once(':').is_some_and(|(media, display)| {
+                media != "print" && matches!(display, "block" | "inline" | "flex" | "grid")
+            })
+        })
+        && e.text().find(|s| !s.trim().is_empty()).is_some_and(|s| {
+            let start = s.trim_start();
+            start.starts_with("Copyright ©") || start.starts_with('©')
         })
 }
 

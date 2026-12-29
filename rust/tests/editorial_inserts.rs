@@ -11,9 +11,11 @@ fn short_date_between_section_heading_and_reporting() {
     assert!(parse(&html, "en")
         .text
         .contains(&format!("decide?\n\n{date}\n\n{B}")));
+    let labeled = html.replace("<div>", "<div class='advertisement'>");
+    assert_eq!(parse(&labeled, "en").text, parse(&html, "en").text);
     for bad in [
         html.replace("<div>", "<div hidden>"),
-        html.replace("<div>", "<div class='advertisement'>"),
+        html.replace("<div>", "<div class='advertisement' data-ad-slot='date'>"),
     ] {
         assert!(!parse(&bad, "en").text.contains(date));
     }

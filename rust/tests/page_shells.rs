@@ -11,7 +11,16 @@ fn theme_page_shell() {
     let page = format!(
         r#"<div class="outer-ad"><div id="td-outer-wrap"><div class="td-transition-content-and-menu td-content-wrap"><article><h1>Opening day</h1><div class="td-post-content"><p>{A}</p><div class=ad><p>{B}</p></div><p>{B}</p></div></article></div></div></div>"#
     );
-    check(&page, &page.replace("td-outer-wrap", "ad-slot"));
+    let label = page.replace("td-outer-wrap", "ad-slot");
+    assert_eq!(parse(&label, "en").text, parse(&page, "en").text);
+    let slot = page.replace("class=ad>", "class=ad data-ad-slot='inline'>");
+    check(
+        &slot,
+        &slot.replace(
+            "id=\"td-outer-wrap\"",
+            "id=\"ad-slot\" data-ad-slot='outer'",
+        ),
+    );
 }
 #[test]
 fn menu_index_on_page_layout() {

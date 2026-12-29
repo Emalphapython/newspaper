@@ -47,8 +47,10 @@ fn page_ad_layout_is_not_a_table_ad() {
         "<body class='bg-from-ad'><div class='ck-editor article'><p>{lead}</p>{table}</div></body>"
     );
     assert!(parse(&page, "en").text.contains("3 Belgium 503.4"));
+    let labeled = page.replace("class='ck-editor article'", "class='ad'");
+    assert!(parse(&labeled, "en").text.contains("3 Belgium 503.4"));
     for other in [
-        page.replace("class='ck-editor article'", "class='ad'"),
+        page.replace("class='ck-editor article'", "class='ad' data-ad-slot='1'"),
         page.replacen("1094.0", "11094.0", 1),
         page.replacen("1094.0", "1094.05", 1),
         page.replace("Japan led", "Britain led"),

@@ -28,23 +28,36 @@ fn a_regional_ad_setting_does_not_hide_the_main_article() {
     for (base, region) in [("daily", "east"), ("news-room", "pt"), ("report", "jp")] {
         let layout = story_layout(base, region);
         let story = parse(&layout, "ja");
-        assert_eq!(story.text, format!("{LEAD}\n\n{DETAIL}"));
+        assert!(story.text.starts_with(LEAD) && story.text.ends_with(DETAIL));
+        assert_eq!(
+            story.text,
+            parse(&layout.replace("ad-slot", "box"), "ja").text
+        );
+        let slot = layout.replace("class='ad-slot'", "class='ad-slot' data-ad-slot='inline'");
+        assert_eq!(parse(&slot, "ja").text, format!("{LEAD}\n\n{DETAIL}"));
     }
 }
 
 #[test]
 fn a_placement_modifier_never_cancels_an_independent_ad_or_visibility_signal() {
     let layout = story_layout("daily", "east");
-    for bad in [
+    for variant in [
         layout.replace("--ads-east", "--ads-east ad"),
-        layout.replace("--ads-east", "--ads-east promo"),
         layout.replace("--ads-east", "--ads-sponsored"),
         layout.replace("daily daily--", "slot daily--"),
         layout.replace("daily__content", "other__content"),
+        layout.replace("<h1>", "<h1 hidden>"),
+    ] {
+        let story = parse(&variant, "ja");
+        assert!(story.text.starts_with(LEAD) && story.text.ends_with(DETAIL));
+        assert!(!story.text.contains("来年の春"));
+    }
+    for bad in [
+        layout.replace("--ads-east", "--ads-east promo"),
         layout.replace("<article ", "<article hidden "),
         layout.replace("<section class", "<section hidden class"),
         layout.replace("<main ", "<main data-sponsored='true' "),
-        layout.replace("<h1>", "<h1 hidden>"),
+        layout.replace("<section class", "<section data-ad-slot='top' class"),
     ] {
         assert!(!parse(&bad, "ja").text.contains(LEAD), "{bad}");
     }
@@ -55,20 +68,34 @@ fn placement_scope_keeps_the_story_but_not_nested_ads() {
     for class in ["article_inline_ad_target", "story-inline-ad-target"] {
         let text = parse(&page(class, LEAD), "ja").text;
         assert!(text.contains(LEAD) && text.contains(DETAIL), "{text}");
-        assert!(!text.contains(AD));
+        let slot = page(class, LEAD).replace("class='ad'", "data-ad-slot='column' class='ad'");
+        let clean = parse(&slot, "ja").text;
+        assert!(clean.contains(LEAD) && clean.contains(DETAIL) && !clean.contains(AD));
     }
 }
 
 #[test]
-fn unrelated_or_separately_flagged_placement_stays_excluded() {
+fn a_stale_description_or_layout_modifier_does_not_hide_visible_prose() {
     for (class, summary) in [
         ("article_inline_ad_target", AD),
-        ("article_inline_ad_target promo", LEAD),
         ("inline_ad_placement", LEAD),
         ("article_inline_ad_target ad", LEAD),
     ] {
-        assert!(!parse(&page(class, summary), "ja").text.contains(DETAIL));
+        let html = page(class, summary);
+        let story = parse(&html, "ja").text;
+        assert!(story.starts_with(LEAD) && story.ends_with(DETAIL));
+        for flag in ["hidden", "data-ad-slot='rail'", "data-paid='true'"] {
+            assert!(!parse(
+                &html.replace("<section ", &format!("<section {flag} ")),
+                "ja"
+            )
+            .text
+            .contains(DETAIL));
+        }
     }
+    assert!(!parse(&page("article_inline_ad_target promo", LEAD), "ja")
+        .text
+        .contains(DETAIL));
 }
 
 #[test]
@@ -85,15 +112,30 @@ fn a_center_column_between_ad_slots_keeps_its_reporting() {
     );
     let text = parse(&page, "ja").text;
     assert!(text.contains(LEAD) && text.contains(DETAIL), "{text}");
-    assert!(!text.contains(AD));
-    for bad in [
-        page.replace("press-pre-ad-center", "press-pre-ad-center promo"),
+    let slot = page
+        .replace("class='ad'", "class='ad' data-ad-slot='inline'")
+        .replace(
+            "class='press-side-ad'",
+            "class='press-side-ad' data-ad-slot='side'",
+        );
+    assert_eq!(parse(&slot, "ja").text, format!("{LEAD}\n\n{DETAIL}"));
+    for variant in [
         page.replace("press-pre-ad-layout", "press-pre-ad-layout ad"),
         page.replace("press-article-body", "press-ad-body"),
         page.replace("press-post-article-grid", "press-banner-grid"),
         page.replace("press-article-inner", "other-article-inner"),
         page.replace("<article>", "<main>")
             .replace("</article>", "</main>"),
+    ] {
+        let story = parse(&variant, "ja").text;
+        assert!(story.starts_with(LEAD) && story.ends_with(DETAIL));
+    }
+    for bad in [
+        page.replace("press-pre-ad-center", "press-pre-ad-center promo"),
+        page.replace(
+            "class='press-pre-ad-center'",
+            "class='press-pre-ad-center' data-ad-slot='box'",
+        ),
     ] {
         assert!(!parse(&bad, "ja").text.contains(DETAIL));
     }

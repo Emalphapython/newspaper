@@ -75,6 +75,32 @@ fn consecutive(root: ElementRef, from: ElementRef, to: ElementRef) -> bool {
     false
 }
 
+fn column_layout(c: &str) -> bool {
+    matches!(
+        c,
+        "vertical-ad-con"
+            | "horizontal-ad-con"
+            | "vertical-ad-container"
+            | "horizontal-ad-container"
+    )
+}
+
+// An owned grid is handled by ad_column below. Generic extraction cannot
+// check the headline, publication metadata and article boundaries together.
+pub(super) fn column_grid(e: ElementRef) -> bool {
+    e.value().classes().any(column_layout)
+        && named(e, "container")
+        && e.descendent_elements().any(|n| named(n, "article-body"))
+        && e.ancestors()
+            .filter_map(ElementRef::wrap)
+            .last()
+            .is_some_and(|root| {
+                open_graph(root, "og:title").is_some()
+                    && open_graph(root, "og:description").is_some()
+                    || super::embedded::disputed_publication(root, "")
+            })
+}
+
 // Some page grids name the entire layout for the ad column. Collect only
 // the public paragraphs directly inside the verified story.
 pub(super) fn ad_column(doc: &Html, url: &str, article: &super::Article) -> Option<String> {
@@ -97,19 +123,10 @@ pub(super) fn ad_column(doc: &Html, url: &str, article: &super::Article) -> Opti
     if bodies.next().is_some() || body.value().name() != "div" {
         return None;
     }
-    let layout = |c: &str| {
-        matches!(
-            c,
-            "vertical-ad-con"
-                | "horizontal-ad-con"
-                | "vertical-ad-container"
-                | "horizontal-ad-container"
-        )
-    };
     let grid = body.ancestors().filter_map(ElementRef::wrap).find(|e| {
         e.value().name() == "div"
             && named(*e, "container")
-            && e.value().classes().any(layout)
+            && e.value().classes().any(column_layout)
             && e.parent()
                 .and_then(ElementRef::wrap)
                 .is_some_and(|n| n.value().name() == "main")
@@ -136,7 +153,9 @@ pub(super) fn ad_column(doc: &Html, url: &str, article: &super::Article) -> Opti
                         || embedded::conflicting_region(n, url)
                         || n.attr("data-article-id").is_some()
                         || n.attr("id").is_some_and(|id| super::NOISE.is_match(id))
-                        || n.value().classes().any(|c| c != "container" && !layout(c))
+                        || n.value()
+                            .classes()
+                            .any(|c| c != "container" && !column_layout(c))
                 } else {
                     contested(n, url)
                 }
@@ -434,7 +453,16 @@ pub(super) fn recover(doc: &Html, selected: &str) -> Option<String> {
                     .any(|a| {
                         hidden_control(a)
                             || access_marker(a)
+                            // The article can declare a paid body and still
+                            // expose a distinct preview before its offer. Only
+                            // the preview can use this paired layout below.
                             || (hidden(a, true, &segments, false, false)
+                                && !(prefix.is_some()
+                                    && e.parent() == Some(*a)
+                                    && a.value().name() == "article"
+                                    && a.attr("data-paid") == Some("true")
+                                    && a.value().attrs().all(|(k, _)| matches!(k, "class" | "id" | "data-paid"))
+                                    && !id_or_class(a).any(|s| super::NOISE.is_match(s)))
                                 && !(summary
                                     && a.value().name() == "div"
                                     && named(a, "head-and-caption")
@@ -904,6 +932,143 @@ pub(super) fn subscription_notice(doc: &Html, url: &str, selected: &mut String) 
             return;
         }
     }
+}
+
+// Some subscription articles declare both the public preview and the paid
+// continuation in NewsArticle.hasPart. Only use visible paragraphs from
+// explicitly free regions of the same story. Never read a body from JSON.
+pub(super) fn declared_parts(doc: &Html, url: &str, title: &str) -> Option<String> {
+    use super::{embedded, title_key};
+    let root = doc.root_element();
+    let mut headings = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "h1");
+    let heading = headings.next()?;
+    let column = heading
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|n| n.value().name() == "article")?;
+    let segments = HashSet::new();
+    let key = title_key(title);
+    if url.is_empty()
+        || key.is_empty()
+        || headings.next().is_some()
+        || embedded::conflicting_url(root, url)
+        || root
+            .descendent_elements()
+            .any(|n| n.value().name() == "meta" && access_marker(n))
+        || title_key(&super::visible_heading(heading, &segments)) != key
+    {
+        return None;
+    }
+    let mut parts = std::collections::HashMap::new();
+    let valid = super::article_declaration(heading, |item| {
+        if item["isAccessibleForFree"] != false
+            || item["mainEntityOfPage"]["@id"] != url
+            || !item["headline"]
+                .as_str()
+                .is_some_and(|h| title_key(&normalize(h)) == key)
+        {
+            return false;
+        }
+        let Some(regions) = item["hasPart"].as_array() else {
+            return false;
+        };
+        let mut publication = item.clone();
+        let Some(fields) = publication.as_object_mut() else {
+            return false;
+        };
+        fields.remove("isAccessibleForFree");
+        fields.remove("hasPart");
+        if embedded::disputed_state(&publication) {
+            return false;
+        }
+        // Do not evaluate arbitrary CSS or guess at missing/conflicting parts.
+        regions.iter().all(|part| {
+            let Some(class) = part["cssSelector"]
+                .as_str()
+                .and_then(|v| v.strip_prefix('.'))
+            else {
+                return false;
+            };
+            let Some(free) = part["isAccessibleForFree"].as_bool() else {
+                return false;
+            };
+            part["@type"] == "WebPageElement"
+                && part.as_object().is_some_and(|p| p.len() == 3)
+                && !class.is_empty()
+                && class
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                && parts.insert(class.to_owned(), free).is_none()
+        })
+    });
+    if valid != Some(true) || !parts.values().any(|free| !free) || !parts.values().any(|free| *free)
+    {
+        return None;
+    }
+    let blocked = |n: ElementRef| {
+        super::hidden(n, true, &segments, false, false)
+            || access_marker(n)
+            || super::noneditorial_attributes(n)
+            || (n.value().name() != "a" && inactive_control(n))
+            || n.value().attrs().any(|(key, value)| match key {
+                "data-status" => value.trim().eq_ignore_ascii_case("unpublished"),
+                "data-published" => value.trim().eq_ignore_ascii_case("false") || value == "0",
+                "data-hidden" => !value.trim().eq_ignore_ascii_case("false") && value != "0",
+                "data-story-url" => value != url,
+                _ => false,
+            })
+            || matches!(n.value().name(), "aside" | "form" | "footer")
+            || n.attr("data-article-id").is_some()
+            || n.attr("itemid").is_some_and(|u| u != url)
+            || n.value().classes().any(|c| {
+                parts.get(c) == Some(&false)
+                    || super::ACCESS.is_match(c) && parts.get(c) != Some(&true)
+            })
+    };
+    if heading
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .chain([heading])
+        .any(blocked)
+    {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for p in column
+        .descendent_elements()
+        .filter(|n| n.value().name() == "p")
+    {
+        let mut free = false;
+        let outside = p
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .take_while(|a| *a != column)
+            .any(|a| {
+                free |= a.value().classes().any(|c| parts.get(c) == Some(&true));
+                a.value().name() == "article" || blocked(a)
+            });
+        if outside
+            || !free
+            || blocked(p)
+            || p.descendent_elements().any(|n| {
+                blocked(n)
+                    || !matches!(
+                        n.value().name(),
+                        "p" | "a" | "b" | "i" | "strong" | "em" | "span" | "br"
+                    )
+            })
+            || p.text().flat_map(str::chars).nth(39).is_none()
+        {
+            continue;
+        }
+        let line = normalize(&p.text().collect::<String>());
+        if !super::notice_only(&line) && !super::interstitial(&line) {
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n\n"))
 }
 
 // A menu layout can enclose the entire main. Recover just the visible

@@ -1,8 +1,138 @@
-//! A press release may put its entire public copy in the NewsArticle
-//! description. Inert markup can supply paragraph and table boundaries
-//! only when it accounts for exactly that copy, with the same headline.
+//! Recover only publisher-corroborated stories from otherwise inert markup.
 use crate::{embedded, normalize};
 use scraper::{ElementRef, Html};
+
+// A component's default slot may contain the whole page. Require one
+// primary section, an independently named story and a matching lead.
+// Do not render components or treat arbitrary template text as visible.
+pub(crate) fn default_story(doc: &Html, url: &str) -> Option<String> {
+    let root = doc.root_element();
+    let meta = |name| super::public_copy::unique_meta(root, url, name);
+    let declared = meta("og:url")?;
+    if meta("og:type")? != "article"
+        || declared.is_empty()
+        || !(url == declared
+            || url
+                .split_once('?')
+                .is_some_and(|(base, _)| base == declared))
+        || embedded::disputed_publication(root, url)
+    {
+        return None;
+    }
+    let gated = |e: ElementRef| {
+        crate::excluded_photo(e)
+            || e.value()
+                .attrs()
+                .any(|(k, _)| matches!(k, "v-if" | "v-else" | "v-else-if" | "v-show" | "v-for"))
+    };
+    let unavailable = |e: ElementRef| gated(e) || super::public_copy::conflicting_region(e, url);
+    let mut mains = root
+        .descendent_elements()
+        .filter(|n| n.value().name() == "main" || n.attr("role") == Some("main"));
+    let main = mains.next()?;
+    let mut templates = main
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .filter(|n| n.value().name() == "template");
+    let slot = templates.next()?;
+    if mains.next().is_some()
+        || templates.next().is_some()
+        || slot.attr("v-slot:default").is_none()
+        || slot
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_none_or(|e| !e.value().name().contains('-'))
+    {
+        return None;
+    }
+    let mut headings = main
+        .descendent_elements()
+        .filter(|e| matches!(e.value().name(), "h1" | "h2"));
+    let heading = headings.next()?;
+    let section = heading
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .take_while(|e| *e != main)
+        .find(|e| matches!(e.value().name(), "section" | "article"))?;
+    let title = crate::title_key(&normalize(&heading.text().collect::<String>()));
+    let social = meta("og:title")?;
+    let short = social
+        .rsplit_once(['(', '（'])
+        .filter(|(_, s)| s.ends_with([')', '）']))
+        .map(|(s, _)| s.trim());
+    if headings.next().is_some()
+        || title.is_empty()
+        || !(crate::title_key(social) == title
+            || short.is_some_and(|s| crate::title_key(s) == title))
+        || heading
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|e| unavailable(e) || (e.value().name() == "template" && e != slot))
+        || heading.descendent_elements().any(unavailable)
+    {
+        return None;
+    }
+    let mut columns = section.descendent_elements().filter(|e| {
+        e.child_elements()
+            .filter(|n| n.value().name() == "p")
+            .nth(1)
+            .is_some()
+    });
+    let body = columns.next()?;
+    if columns.next().is_some()
+        || std::iter::once(body)
+            .chain(
+                body.ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .take_while(|e| *e != section),
+            )
+            .any(|e| {
+                unavailable(e) || matches!(e.value().name(), "article" | "template" | "section")
+            })
+    {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut paragraphs = 0;
+    let lead: String = normalize(meta("og:description")?)
+        .chars()
+        .take(48)
+        .collect();
+    for n in body
+        .child_elements()
+        .filter(|n| matches!(n.value().name(), "p" | "h3" | "h4"))
+    {
+        if n.descendants().filter_map(ElementRef::wrap).any(|e| {
+            // Inline links can name a person or institution within prose.
+            if e.value().name() == "a" {
+                return gated(e)
+                    || crate::restricted_region(e)
+                    || super::public_copy::conflicting_labels(e, url)
+                    || !e.attr("href").is_some_and(|s| {
+                        s.starts_with('/') || s.starts_with("https://") || s.starts_with("http://")
+                    });
+            }
+            unavailable(e) || matches!(e.value().name(), "script" | "style" | "template" | "iframe")
+        }) {
+            continue;
+        }
+        let line = normalize(&crate::text_with_breaks(n));
+        if line.is_empty()
+            || n.child_elements()
+                .any(|e| e.value().name() == "a" && normalize(&crate::text_with_breaks(e)) == line)
+        {
+            continue;
+        }
+        if n.value().name() == "p" {
+            if paragraphs == 0 && (lead.chars().count() < 32 || !line.starts_with(&lead)) {
+                return None;
+            }
+            paragraphs += 1;
+        }
+        lines.push(line);
+    }
+    (paragraphs >= 2).then(|| lines.join("\n\n"))
+}
 
 fn lines(table: ElementRef) -> Option<String> {
     let mut rows = Vec::new();
@@ -26,6 +156,8 @@ fn lines(table: ElementRef) -> Option<String> {
     (!rows.is_empty()).then(|| rows.join("\n"))
 }
 
+// A press release may put its entire public copy in the NewsArticle
+// description. Use the template only to restore its original boundaries.
 pub(crate) fn template_text(doc: &Html, url: &str) -> Option<(String, String)> {
     let root = doc.root_element();
     let nodes = || root.descendants().filter_map(ElementRef::wrap);

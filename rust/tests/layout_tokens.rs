@@ -16,10 +16,22 @@ fn viewport_height_reserving_space_for_an_ad_is_not_an_ad_slot() {
             <div class="ad-slot"><p>Contáctenos para anunciarse en esta página.</p></div>
             <p>{last}</p></div></div></main></div>"#
         );
-        assert_eq!(parse(&page, "es").text, full);
+        let slot = page.replace(
+            "<div class=\"ad-slot\"",
+            "<div data-ad-slot='inside' class=\"ad-slot\"",
+        );
+        assert_eq!(parse(&slot, "es").text, full);
+        let visible = parse(&page, "es").text;
+        assert!(visible.starts_with(first) && visible.ends_with(last));
+        let secondary = parse(&page.replace(height, &format!("ad-slot {height}")), "es").text;
+        if height.contains("footer") {
+            assert!(secondary.is_empty());
+        } else {
+            assert_eq!(secondary, visible);
+        }
         for bad in [
             page.replace(height, &format!("promo {height}")),
-            page.replace(height, &format!("ad-slot {height}")),
+            page.replacen("<div ", "<div data-ad-slot='top' ", 1),
             page.replace(height, &format!("{height} related")),
             page.replace("class=\"flex ", "hidden class=\"flex "),
             page.replace("class=\"story\"", "class=\"story\" data-paid=\"true\""),

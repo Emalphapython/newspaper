@@ -13,9 +13,14 @@ fn restores_complete_labelled_list() {
             .count(),
         1
     );
-    assert!(!parse(&page.replace("<ul>", "<ul class='ad'>"), "en")
-        .text
-        .contains("North:"));
+    let labeled = page.replace("<ul>", "<ul class='ad'>");
+    assert_eq!(parse(&labeled, "en").text, parse(&page, "en").text);
+    assert!(!parse(
+        &labeled.replace("class='ad'", "class='ad' data-ad-slot='list'"),
+        "en"
+    )
+    .text
+    .contains("North:"));
 }
 #[test]
 fn restores_table_footnote() {

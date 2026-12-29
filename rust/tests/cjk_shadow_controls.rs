@@ -20,7 +20,9 @@ fn editorial_layout_does_not_override_restricted_or_unrelated_ancestors() {
         let visible = body(&format!("<main>{heading}<p>{prose}</p></main>"), lang);
         assert!(visible.contains(prose), "{visible}");
         let story = container.replace("CONTENT", prose);
-        for ancestor in ["div hidden", "div data-access='paid'", "div class='ad'", "div class='related'", "nav"] {
+        let label=format!("<main>{heading}<div class='ad'>{story}</div></main>");
+        assert_eq!(body(&label,lang),prose);
+        for ancestor in ["div hidden", "div data-access='paid'", "div class='ad' data-ad-slot='rail'", "div class='related'", "nav"] {
             let tag = ancestor.split_whitespace().next().unwrap();
             let html = format!("<main>{heading}<{ancestor}>{story}</{tag}></main>");
             assert!(!body(&html, lang).contains(prose), "{ancestor} {container}");
@@ -51,7 +53,7 @@ fn ad_target_layout_never_promotes_inline_ads_or_other_stories() {
         "article_inline_ad_target",
     ] {
         for attr in [
-            "class='ad'",
+            "class='ad' data-ad-slot='inline'",
             "class='related'",
             "hidden",
             "data-access='paid'",
@@ -63,11 +65,13 @@ fn ad_target_layout_never_promotes_inline_ads_or_other_stories() {
             );
             let text = body(&html, "ja");
             assert!(!text.contains(unrelated), "{layout} {attr}: {text}");
-            if layout != "article-body ad_sp_article_body_tcd" || !text.is_empty() {
-                assert!(
-                    text.contains(BUDGET) && text.contains(end),
-                    "{layout} {attr}: {text}"
-                );
+            assert_eq!(text, format!("{BUDGET}\n\n{end}"), "{layout} {attr}");
+            if attr.contains("data-ad-slot") {
+                // Without an explicit placement this is indistinguishable from
+                // another visible paragraph. Keep both facts in order.
+                let label = body(&html.replace(attr, "class='ad'"), "ja");
+                assert_eq!(label, body(&html.replace(attr, "class='box'"), "ja"));
+                assert!(label.starts_with(BUDGET) && label.ends_with(end));
             }
         }
     }

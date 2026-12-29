@@ -118,7 +118,7 @@ pub(super) fn article_tab(
         || super::owner_layout::article_conflict(pane, url)
         || article
             .descendent_elements()
-            .any(super::owner_layout::linked_heading)
+            .any(|n| super::owner_layout::linked_heading(n) || super::visibility_attrs(n).withheld)
     {
         return;
     }

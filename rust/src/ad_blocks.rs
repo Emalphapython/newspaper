@@ -3,9 +3,48 @@
 use super::named;
 use scraper::ElementRef;
 
+// A page may configure its ad server on the reading column itself. Only
+// treat a declared slot as a separate pitch when the publisher also marks
+// it as complementary and links to sponsored content inside it.
+pub(super) fn sponsored_slot(e: ElementRef) -> bool {
+    if !matches!(e.value().name(), "div" | "section" | "aside")
+        || !e
+            .attr("role")
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("complementary"))
+        || super::article_body(e)
+    {
+        return false;
+    }
+    let mut sponsored = false;
+    for n in e.descendent_elements() {
+        if matches!(n.value().name(), "main" | "article" | "h1") || super::article_body(n) {
+            return false;
+        }
+        sponsored |= n.value().name() == "a"
+            && n.attr("rel").is_some_and(|v| {
+                v.split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("sponsored"))
+            });
+    }
+    sponsored
+}
+
 pub(super) fn supplement(e: ElementRef, class: Option<&str>) -> bool {
     let Some(class) = class else { return false };
     match e.value().name() {
+        // An app promotion can outscore the actual video description. Exclude
+        // its compact logo and pitch, even if the container has no ad label.
+        "div" if class.contains("banner-info") && named(e, "banner-info") => {
+            let mut parts = e.child_elements();
+            matches!((parts.next(), parts.next(), parts.next()),
+                (Some(logo), Some(pitch), None)
+                if named(logo, "banner-logo") && named(pitch, "banner-description")
+                && logo.child_elements().any(|n| n.value().name() == "img")
+                && pitch.child_elements().all(|n| n.value().name() == "span")
+                && super::next_element(e).is_some_and(|link|
+                    link.value().name() == "a" && link.attr("href").is_some()
+                    && (link.attr("download").is_some() || named(link, "button"))))
+        }
         // A single ad placement can look like a complete story section.
         // Require a tracked call to action inside the placement so an
         // editorial link or an ordinary heading cannot hide nearby prose.

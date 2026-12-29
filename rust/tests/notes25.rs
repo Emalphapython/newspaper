@@ -146,6 +146,7 @@ fn keep_editorial_paragraphs_outside_the_ad_slot() {
     for attr in [
         "data-ad-slot='123'",
         "class='advertisement'",
+        "class='advertisement' data-ad-slot='rail'",
         "data-premium='true'",
         "class='paid-content'",
         "data-premium='false'",
@@ -158,7 +159,10 @@ fn keep_editorial_paragraphs_outside_the_ad_slot() {
         assert!(text.contains(FIRST) && text.contains(LAST), "{attr} {text}");
         assert_eq!(
             text.contains(offer),
-            matches!(attr, "data-premium='false'" | "class='editorial'"),
+            matches!(
+                attr,
+                "data-premium='false'" | "class='editorial'" | "class='advertisement'"
+            ),
             "{attr} {text}"
         );
     }
@@ -176,7 +180,15 @@ fn rotating_ads_do_not_change_neighboring_reporting() {
                 let mut blocks = vec![format!("<p>{lead}</p>"), format!("<p>{end}</p>")];
                 blocks.insert(index,format!("<div {attr}>{copy}</div>"));
                 let page=format!("<article>{}</article>",blocks.concat());
-                assert_eq!(parse(&page,"en").text,expected,"{attr} {copy} at {index}");
+                let text=parse(&page,"en").text;
+                if attr=="class='advertisement'" {
+                    assert_eq!(text,parse(&page.replace(attr,"class='box'"),"en").text);
+                    let facts=text.split("\n\n").filter(|p|*p==lead || *p==end).collect::<Vec<_>>();
+                    assert_eq!(facts,[lead,end],"{copy} at {index}");
+                    assert!(!text.contains("renderAdvert"));
+                } else {
+                    assert_eq!(text,expected,"{attr} {copy} at {index}");
+                }
             }
         }
     }

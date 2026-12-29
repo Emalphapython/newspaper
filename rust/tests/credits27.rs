@@ -14,7 +14,10 @@ fn labeled_sources_stay_with_selected_reporting() {
  ] {
   let html=format!("<article><p>{FIRST}</p><p>{LAST}</p>{markup}</article>");
   assert_eq!(parse(&html,"en").text,format!("{FIRST}\n\n{LAST}\n\n{credit}"),"{markup}");
-  for flag in ["hidden", "class='ad'", "data-access='premium'"]{
+  let labeled=html.replace(markup,&format!("<div class='ad'>{markup}</div>"));
+  let visible=parse(&labeled,"en").text;
+  assert!(visible.contains(FIRST) && visible.contains(LAST));
+  for flag in ["hidden", "class='ad' data-ad-slot='source'", "data-access='premium'"]{
    let hidden=html.replace(markup,&format!("<div {flag}>{markup}</div>"));
    assert!(!parse(&hidden,"en").text.contains(credit),"{hidden}");
   }

@@ -12,13 +12,23 @@ fn responsive_width_can_account_for_an_ad_on_free_pages() {
     </div>"#
     );
     assert_eq!(parse(&page, "en").text, format!("{FIRST}\n\n{LAST}"));
+    assert_eq!(
+        parse(&page.replace("min-", "ad-"), "en").text,
+        format!("{FIRST}\n\n{LAST}")
+    );
+    for visible in [
+        page.replace("isAccessibleForFree", "enabled"),
+        page.replace("<h1>", "<h2>"),
+    ] {
+        assert!(parse(&visible, "en")
+            .text
+            .ends_with(&format!("{FIRST}\n\n{LAST}")));
+    }
     for blocked in [
         page.replace("true", "false"),
-        page.replace("isAccessibleForFree", "enabled"),
         page.replace("NewsArticle", "Product"),
-        page.replace("<h1>", "<h2>"),
         page.replace("min-", "promo min-"),
-        page.replace("min-", "ad-"),
+        page.replace("<div ", "<div data-ad-slot='rail' "),
         page.replace("<div ", "<div hidden "),
     ] {
         assert_eq!(parse(&blocked, "en").text, "");
@@ -36,8 +46,16 @@ fn layout_flags_describe_widgets_beside_a_story() {
             r#"<script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":true}}</script><div class="{classes}"><{tag}><h1>New timetable</h1><p>{FIRST}</p><p>{LAST}</p></{tag}></div>"#
         );
         assert_eq!(parse(&page, "en").text, format!("{FIRST}\n\n{LAST}"));
+        let subheading = page.replace("<h1>", "<h2>");
+        let body = parse(&subheading, "en").text;
+        if classes.starts_with("has-ad") {
+            assert!(body.ends_with(&format!("{FIRST}\n\n{LAST}")));
+        } else {
+            assert!(body.is_empty());
+        }
         for blocked in [
-            page.replace("<h1>", "<h2>"),
+            page.replace("<h1>", "<h2>")
+                .replace("<div ", "<div data-ad-slot='rail' "),
             page.replace(classes, &format!("promo {classes}")),
         ] {
             assert_eq!(parse(&blocked, "en").text, "");
@@ -58,14 +76,19 @@ fn wrappers_cannot_restore_a_restricted_preview() {
 }
 
 #[test]
-fn layout_inside_a_story_must_contain_an_explicit_body() {
+fn explicit_and_unmarked_prose_inside_a_story() {
     let page = format!(
         r#"<main><article><div class="single-news-text-ad"><div itemprop="articleBody"><p>{FIRST}</p><p>{LAST}</p></div></div></article></main>"#
     );
     assert_eq!(parse(&page, "en").text, format!("{FIRST}\n\n{LAST}"));
-    for blocked in [
+    for visible in [
         page.replace("articleBody", "description"),
         page.replace("article>", "section>"),
+    ] {
+        assert_eq!(parse(&visible, "en").text, format!("{FIRST}\n\n{LAST}"));
+    }
+    for blocked in [
+        page.replace("<div class", "<div data-ad-slot='body' class"),
         page.replace("text-ad", "text-ad promo"),
     ] {
         assert_eq!(parse(&blocked, "en").text, "");
