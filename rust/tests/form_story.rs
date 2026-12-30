@@ -262,3 +262,22 @@ fn a_small_screen_media_rule_does_not_hide_the_desktop_article() {
         assert!(read(active).is_empty(), "{active}");
     }
 }
+
+#[test]
+fn postback_quotes_keep_line_breaks_between_prices_and_markup_inside_prices() {
+    let title = "Grain prices fall on Tuesday";
+    let first = "Local traders said the price of grain fell after the markets reopened on Tuesday.";
+    let second = "The exchange reported that tighter controls on shipping would remain in place.";
+    for prices in [
+        "39.7<br>40.2",
+        "<span>39.</span><b>7</b><br/><strong>40</strong>.2",
+        "39.7<br> <br>40.2",
+    ] {
+        let html = page(title, STATE, &[first, second, "Buy / Sell", prices]);
+        assert_eq!(
+            parse(&html, "en").text,
+            [first, second, "Buy / Sell", "39.7 40.2"].join("\n\n"),
+            "{prices}"
+        );
+    }
+}
