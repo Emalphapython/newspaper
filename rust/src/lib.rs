@@ -11004,8 +11004,45 @@ fn interstitial(text: &str) -> bool {
     if text.is_empty() || text.len() > 512 {
         return false;
     }
+    // An unrendered metadata strip can score as prose. Require multiple
+    // unresolved fields and allow only short labels between them.
+    if text.starts_with("{{") && text.ends_with("}}") {
+        static FIELDS: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"\A\{\{[\w.]+\}\}(?:[\s:：]*(?:\p{L}{1,16}\s*[:：]\s*)?\{\{[\w.]+\}\}){2,}\z",
+            )
+            .unwrap()
+        });
+        if FIELDS.is_match(text) {
+            return true;
+        }
+    }
+    if matches!(
+        text.trim_end_matches(['.', '…', '。']),
+        "正在进行安全检查，请稍候" | "正在进行安全检测，请稍候"
+    ) {
+        return true;
+    }
     let message = text.trim_end_matches('.');
     let lower = message.to_ascii_lowercase();
+    if let Some(host) = lower.strip_prefix("checking your browser before accessing ") {
+        let host = host.trim_end();
+        if host.contains('.')
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return true;
+        }
+    }
+    if lower.starts_with("as you were browsing something about your browser made us think you were a bot.")
+        && lower.ends_with("to regain access, please make sure that cookies and javascript are enabled before reloading the page")
+    {
+        return true;
+    }
     let request = lower
         .strip_prefix("please ")
         .unwrap_or(&lower)
@@ -11034,6 +11071,8 @@ fn interstitial(text: &str) -> bool {
     matches!(
         lower.as_str(),
         "access denied"
+            | "reload to try again, or go back"
+            | "one quick check before we take you through. complete the security code below to continue"
             | "get unlimited access to articles from reuters and every other news source on tradingview"
             | "your account has been registered, and you are now logged in.\n\ncheck your email for details"
             | "checking your browser\n\nthis is a one-time security check"

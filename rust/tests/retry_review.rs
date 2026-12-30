@@ -301,3 +301,46 @@ fn a_detached_licensing_panel_cannot_outscore_a_sibling_report() {
         assert!(!read(attr).contains(news), "{attr}");
     }
 }
+
+#[test]
+fn standalone_retry_screens_are_not_reporting() {
+    for (lang, message) in [
+        ("zh", "正在进行安全检查，请稍候..."),
+        ("zh", "正在进行安全检测，请稍候…"),
+        ("ko", "Reload to try again, or go back."),
+        ("en", "One quick check before we take you through. Complete the security code below to continue."),
+        ("zh", "{{editorLabel}}：{{maineditor}} 文字编辑：{{writerName}} 题图来源：{{picSource}}"),
+    ] {
+        let page = format!("<article><p>{message}</p></article>");
+        assert!(parse(&page, lang).text.is_empty(), "{message}");
+    }
+}
+
+#[test]
+fn reporting_about_an_error_or_template_is_preserved() {
+    for quote in [
+        "Reload to try again, or go back.",
+        "正在进行安全检查，请稍候...",
+        "{{editorLabel}}: {{name}} {{author}}",
+    ] {
+        let body = format!(
+            "The bank displayed {quote} before it restored service for 27,000 customers on Monday."
+        );
+        let page = format!("<article><p>{body}</p></article>");
+        assert_eq!(parse(&page, "en").text, body);
+    }
+}
+
+#[test]
+fn browser_check_domains_and_bot_instructions_leave_retry_available() {
+    for screen in [
+        "Checking your browser before accessing daily.example ...",
+        "As you were browsing something about your browser made us think you were a bot.<br>You've disabled cookies in your web browser.<br>To regain access, please make sure that cookies and JavaScript are enabled before reloading the page.",
+    ] {
+        let html = format!("<article><p>{screen}</p></article>");
+        assert!(parse(&html, "en").text.is_empty(), "{screen}");
+    }
+    let text = "Checking your browser before accessing bank accounts can prevent fraud, the regulator said.";
+    let html = format!("<article><p>{text}</p></article>");
+    assert_eq!(parse(&html, "en").text, text);
+}
