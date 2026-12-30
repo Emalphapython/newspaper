@@ -34,13 +34,29 @@ fn stamped_byline(text: &str) -> bool {
         let name = r"\p{Lu}[\p{L}\p{M}’'-]+";
         let stamp = r"(?:[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}),? [0-9]{1,2}:[0-9]{2}";
         Regex::new(&format!(
-            r"\A(?i:by|por|par) {name}(?: (?:(?:de|da|do|del|la) )*{name}){{1,2}}(?: \| |,? |\n\n)({stamp})(?: (?i:([ap])\.? ?m\.?))?\z"
+            r"\A(?i:by|por|par|redacción:|redação:) {name}(?: (?:(?:de|da|do|del|la) )*{name}){{1,2}}(?: \| |,? |\n\n)(?:({stamp})(?: (?i:([ap])\.? ?m\.?))?|([0-9]{{1,2}}) ([a-zA-Z]{{3}}) ([0-9]{{4}}) \| ([0-9]{{1,2}}:[0-9]{{2}})(?: [Hh])?)\z"
         ))
         .unwrap()
     });
     let Some(parts) = CREDIT.captures(text) else {
         return false;
     };
+    if let Some(month) = parts.get(4) {
+        let month = month.as_str().to_ascii_lowercase();
+        let english = match month.as_str() {
+            "ene" => "jan",
+            "fev" => "feb",
+            "abr" => "apr",
+            "mai" => "may",
+            "ago" => "aug",
+            "set" => "sep",
+            "out" => "oct",
+            "dic" | "dez" => "dec",
+            other => other,
+        };
+        let stamp = format!("{} {english} {} {}", &parts[3], &parts[5], &parts[6]);
+        return chrono::NaiveDateTime::parse_from_str(&stamp, "%d %b %Y %H:%M").is_ok();
+    }
     let mut stamp = parts[1].to_owned();
     if let Some(period) = parts.get(2) {
         stamp.push_str(period.as_str());
