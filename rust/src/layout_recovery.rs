@@ -774,7 +774,8 @@ impl Page<'_> {
             {
                 return None;
             }
-            let value = normalize(&p.text().collect::<String>());
+            // Adjacent quotes separated by <br> must not become one number.
+            let value = normalize(&super::text_with_breaks(p));
             if !value.is_empty() {
                 text.push(value);
             }
