@@ -7163,6 +7163,23 @@ fn select_body(
             .map(|node| node.id())
     };
     let closing_table = table(last_passage);
+    // A report can end with the figures. Only extend through uninterrupted
+    // siblings of the last selected block, never past an intervening widget.
+    let mut closing_row = last_passage.id;
+    let mut row_end = last;
+    for (i, row) in passages.iter().enumerate().skip(last + 1) {
+        if !row.unlinked
+            || row.score != 0
+            || row.text.chars().nth(39).is_some()
+            || !element(closing_row)
+                .and_then(next_element)
+                .is_some_and(|e| e.id() == row.id && article_row(e))
+        {
+            break;
+        }
+        closing_row = row.id;
+        row_end = i;
+    }
     // A rule implicitly closes the bold subject paragraph before a list.
     // Keep the two introductory paragraphs only for a labeled list.
     let list_intro = first_block.is_some_and(|item| {
@@ -7878,6 +7895,7 @@ fn select_body(
             });
         let in_body = selected || linked_lead || inset || faq_answer || status || lead_photo || embedded_fact
             || results
+            || (row_end > last + 1 && i > last && i <= row_end)
             || compact_tail
             || quote
             || dated_row
@@ -11025,6 +11043,22 @@ fn interstitial(text: &str) -> bool {
     }
     let message = text.trim_end_matches('.');
     let lower = message.to_ascii_lowercase();
+    if matches!(
+        text.to_ascii_lowercase().as_str(),
+        "loading..." | "loading…" | "cargando..." | "cargando…" | "carregando..." | "carregando…"
+    ) {
+        return true;
+    }
+    if lower.starts_with("this question is for testing whether") {
+        static FORM: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+            r"\Athis question is for testing whether you are a human visitor and to prevent automated spam submission\.\s+",
+            r"(?:audio is not supported in your browser\.\s+)?what code is in the image\?",
+            r"(?:\s+your support id is: [0-9]+)?\z"
+        )).unwrap()
+        });
+        return FORM.is_match(&lower);
+    }
     if let Some(host) = lower.strip_prefix("checking your browser before accessing ") {
         let host = host.trim_end();
         if host.contains('.')
@@ -11527,6 +11561,35 @@ fn spaced_item(
     }
     *next = adjacent(blank).map(|n| n.id());
     true
+}
+
+// A series of flat blocks can be a list without list markup. Keep them
+// as supporting text, without giving them a vote in article selection.
+fn article_row(e: ElementRef) -> bool {
+    let div = |node: ElementRef| node.value().name() == "div";
+    div(e)
+        && ["data-story-url", "data-article-url", "data-post-url"]
+            .iter()
+            .all(|key| e.attr(key).is_none())
+        && e.parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|p| p.value().name() == "article" || article_body(p))
+        && (e
+            .prev_siblings()
+            .find_map(ElementRef::wrap)
+            .is_some_and(div)
+            || next_element(e).is_some_and(div))
+        && !unrelated_detail(e)
+        && !named(e, "sidebar")
+        && e.descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .all(|child| {
+                matches!(
+                    child.value().name(),
+                    "span" | "strong" | "b" | "i" | "em" | "small" | "br" | "sup" | "sub"
+                )
+            })
 }
 
 fn short_layout_cell(e: ElementRef) -> bool {
@@ -12966,7 +13029,7 @@ fn parse_page(
                                             || review_label(e)
                                             || comparison_detail(e)))
                                     || (tag == "div"
-                                        && (semantic && short_layout_cell(e)
+                                        && (semantic && (short_layout_cell(e) || article_row(e))
                                             || spaced_item(
                                                 e,
                                                 passages.last(),
